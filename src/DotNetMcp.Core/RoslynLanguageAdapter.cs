@@ -69,10 +69,10 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         var query = name.Trim();
         var matches = new List<(Project Project, ISymbol Symbol)>();
-        var timedOut = false;
+        ResolveScanOutcome outcome;
         if (string.IsNullOrWhiteSpace(projectId))
         {
-            timedOut = await CollectResolveMatchesAsync(session, projects, query, matches, cancellationToken)
+            outcome = await CollectResolveMatchesAsync(session, projects, query, matches, cancellationToken)
                 .ConfigureAwait(false);
         }
         else
@@ -83,6 +83,8 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 await AddResolveMatchesAsync(session, project, query, matches, cancellationToken)
                     .ConfigureAwait(false);
             }
+
+            outcome = ResolveScanOutcome.Complete;
         }
 
         var memberHint = query.Contains('.')
@@ -91,10 +93,10 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         if (matches.Count == 0)
         {
-            if (timedOut)
+            if (outcome.TimedOut)
             {
                 return (null, new SoftBudgetExceededError(
-                    $"Timed out while resolving '{name}' before any match was found.",
+                    $"Timed out while resolving '{name}' before any match was found{outcome.DescribeCoverage()}.",
                     "Pass projectId from workspace_list_projects, or retry symbol_resolve." + memberHint));
             }
 
@@ -141,11 +143,20 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 "Pass a signature-qualified name to symbol_resolve, or resolve the containing type first and call symbol_members on its handle."));
         }
 
-        if (timedOut)
+        if (outcome.TimedOut)
         {
+            var candidateIds = matches
+                .Select(m => m.Project.Id.Id.ToString("D"))
+                .Distinct()
+                .Take(5)
+                .ToList();
+            var ids = string.Join(", ", candidateIds);
+            var unscanned = outcome.UnscannedNames.Count > 0
+                ? $" {outcome.UnscannedNames.Count} candidate project unit(s) were not scanned: {DescribeUnscanned(outcome.UnscannedNames)}."
+                : string.Empty;
             return (null, new SoftBudgetExceededError(
-                $"Timed out while resolving '{name}' after finding a candidate; remaining projects were not scanned.",
-                "Pass projectId from workspace_list_projects, or retry symbol_resolve." + memberHint));
+                $"Timed out while resolving '{name}' after finding a candidate in projectId(s): {ids}.{unscanned}",
+                $"Call symbol_resolve with projectId '{candidateIds[0]}' to use the found candidate, or pick another listed projectId." + memberHint));
         }
 
         var (projectHit, symbolHit) = matches[0];
@@ -642,7 +653,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         roslynLanguage is LanguageNames.CSharp or LanguageNames.VisualBasic;
 
 
-    private async Task<bool> CollectResolveMatchesAsync(
+    private async Task<ResolveScanOutcome> CollectResolveMatchesAsync(
         IWorkspaceSession session,
         IReadOnlyList<Project> projects,
         string query,
@@ -668,10 +679,12 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         }
 
         AddWarmResolveMatches(cache, warmMain, query, matches);
+        AddWarmResolveMatches(cache, warmTestLike, query, matches);
 
         var segment = query.Split('.', 2)[0];
         var named = remainingMain.Where(p => ProjectNameLooksLike(p, segment)).ToList();
         var rest = remainingMain.Except(named).ToList();
+        var ordered = named.Concat(rest).Concat(remainingTestLike).ToList();
 
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (_softBudgets.SingleProjectCompile <= TimeSpan.Zero)
@@ -683,30 +696,76 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             budgetCts.CancelAfter(_softBudgets.SingleProjectCompile);
         }
 
+        var scannedIds = new HashSet<ProjectId>();
+        var ruledOutIds = new HashSet<ProjectId>();
+        var timedOut = false;
         try
         {
-            foreach (var project in named.Concat(rest))
+            // Cold projects pay a compilation each; classify them through the
+            // source-declaration index first so only plausible candidates are
+            // compiled (issue #550). The check itself rides the same budget.
+            var candidates = await ResolveScanGate
+                .ClassifyAsync(ordered, query, budgetCts.Token)
+                .ConfigureAwait(false);
+
+            foreach (var project in ordered)
             {
-                budgetCts.Token.ThrowIfCancellationRequested();
-                await AddResolveMatchesAsync(session, project, query, matches, budgetCts.Token)
-                    .ConfigureAwait(false);
+                if (!candidates.Contains(project.Id))
+                {
+                    ruledOutIds.Add(project.Id);
+                }
             }
 
-            AddWarmResolveMatches(cache, warmTestLike, query, matches);
-
-            foreach (var project in remainingTestLike)
+            foreach (var project in ordered)
             {
+                if (ruledOutIds.Contains(project.Id))
+                {
+                    continue;
+                }
+
                 budgetCts.Token.ThrowIfCancellationRequested();
                 await AddResolveMatchesAsync(session, project, query, matches, budgetCts.Token)
                     .ConfigureAwait(false);
+                scannedIds.Add(project.Id);
+            }
+
+            // A dotted query can still resolve a metadata symbol (e.g. a BCL type)
+            // in a project that declares no such source name. Pay the fallback only
+            // when nothing matched — bare names only ever found metadata members
+            // there, which were ambiguity noise rather than answers.
+            if (matches.Count == 0 && query.Contains('.'))
+            {
+                foreach (var project in ordered)
+                {
+                    if (!ruledOutIds.Contains(project.Id))
+                    {
+                        continue;
+                    }
+
+                    budgetCts.Token.ThrowIfCancellationRequested();
+                    await AddResolveMatchesAsync(session, project, query, matches, budgetCts.Token)
+                        .ConfigureAwait(false);
+                    scannedIds.Add(project.Id);
+                    ruledOutIds.Remove(project.Id);
+                }
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return true;
+            timedOut = true;
         }
 
-        return false;
+        var unscanned = ordered
+            .Where(p => !scannedIds.Contains(p.Id) && !ruledOutIds.Contains(p.Id))
+            .Select(p => p.Name)
+            .ToList();
+        return new ResolveScanOutcome(timedOut, scannedIds.Count, ruledOutIds.Count, unscanned);
+    }
+
+    private static string DescribeUnscanned(IReadOnlyList<string> names)
+    {
+        var listed = string.Join(", ", names.Take(5).Select(n => $"'{n}'"));
+        return names.Count > 5 ? $"{listed}, and {names.Count - 5} more" : listed;
     }
 
     private static void AddWarmResolveMatches(
