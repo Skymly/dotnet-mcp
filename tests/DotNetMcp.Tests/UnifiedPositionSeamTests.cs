@@ -55,9 +55,13 @@ public class UnifiedPositionSeamTests
             Assert.Equal("MissingType", source.Substring(start, length));
             var locator = new Dictionary<string, object?>
             {
-                ["projectId"] = projectId, ["diagnosticId"] = "CS0246", ["filePath"] = path,
-                ["line"] = item.GetProperty("line").GetInt32(), ["column"] = item.GetProperty("column").GetInt32(),
-                ["endLine"] = item.GetProperty("endLine").GetInt32(), ["endColumn"] = item.GetProperty("endColumn").GetInt32()
+                ["projectId"] = projectId,
+                ["diagnosticId"] = "CS0246",
+                ["filePath"] = path,
+                ["line"] = item.GetProperty("line").GetInt32(),
+                ["column"] = item.GetProperty("column").GetInt32(),
+                ["endLine"] = item.GetProperty("endLine").GetInt32(),
+                ["endColumn"] = item.GetProperty("endColumn").GetInt32()
             };
             var fixes = await fx.Client.CallToolAsync("diagnostics_list_fixes", locator);
             Assert.True(fixes.IsError is not true, InProcessMcpFixture.TextOf(fixes));

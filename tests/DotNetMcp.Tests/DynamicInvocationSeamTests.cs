@@ -87,7 +87,9 @@ public class DynamicInvocationSeamTests
             var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
             var restore = new ProcessStartInfo("dotnet")
             {
-                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 ArgumentList = { "restore", project, "--source", feed, "-p:NuGetAudit=false", "--nologo" }
             };
             using (var process = Process.Start(restore)!)

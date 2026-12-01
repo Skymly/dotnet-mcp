@@ -144,7 +144,10 @@ public class SymbolFindReferencesSeamTests
                 var response = await fx.Client.CallToolAsync("symbol_find_references",
                     new Dictionary<string, object?>
                     {
-                        ["handle"] = handle, ["entireSolution"] = true, ["limit"] = 1, ["cursor"] = cursor
+                        ["handle"] = handle,
+                        ["entireSolution"] = true,
+                        ["limit"] = 1,
+                        ["cursor"] = cursor
                     });
                 Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
                 var page = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(response);

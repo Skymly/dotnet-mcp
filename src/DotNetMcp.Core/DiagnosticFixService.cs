@@ -433,7 +433,7 @@ public sealed class DiagnosticFixService
                 "Call diagnostics_list_fixes again and select a current fix."));
         }
 
-        for (var applied = 0; ; )
+        for (var applied = 0; ;)
         {
             var currentDoc = currentSolution.GetDocument(currentDocId);
             if (currentDoc is null)
