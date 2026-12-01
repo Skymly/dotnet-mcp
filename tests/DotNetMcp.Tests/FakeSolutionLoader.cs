@@ -987,8 +987,8 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
     }
 
     public static FakeSolutionLoader ImmediateWithAvalonia(
-        string projectFilePath = @"C:\fake\AvaloniaApp.csproj") =>
-        new(TimeSpan.Zero, () => CreateAvaloniaLoaded(projectFilePath));
+        string projectFilePath = @"C:\fake\AvaloniaApp.csproj", bool includeNameGenerator = true) =>
+        new(TimeSpan.Zero, () => CreateAvaloniaLoaded(projectFilePath, includeNameGenerator));
 
     public static FakeSolutionLoader ImmediateWithMaui(
         string projectFilePath = @"C:\fake\MauiApp.csproj") =>
@@ -1005,7 +1005,8 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
     /// <summary>
     /// Avalonia-shaped code-behind type for x:Class resolution. Does not load WPF/MAUI/WinUI.
     /// </summary>
-    public static LoadedSolution CreateAvaloniaLoaded(string projectFilePath = @"C:\fake\AvaloniaApp.csproj")
+    public static LoadedSolution CreateAvaloniaLoaded(
+        string projectFilePath = @"C:\fake\AvaloniaApp.csproj", bool includeNameGenerator = true)
     {
         var workspace = new AdhocWorkspace();
         var appId = ProjectId.CreateNewId();
@@ -1122,10 +1123,13 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
         solution = solution.AddMetadataReference(appId, runtime);
         solution = solution.AddMetadataReference(controlsId, runtime);
         solution = solution.AddProjectReference(appId, new ProjectReference(controlsId));
-        var generatorAssemblyPath = typeof(Avalonia.NameGenerator.NameGenerator).Assembly.Location;
-        solution = solution.AddAnalyzerReference(
-            appId,
-            new AnalyzerFileReference(generatorAssemblyPath, TestAnalyzerAssemblyLoader.Instance));
+        if (includeNameGenerator)
+        {
+            var generatorAssemblyPath = typeof(Avalonia.NameGenerator.NameGenerator).Assembly.Location;
+            solution = solution.AddAnalyzerReference(
+                appId,
+                new AnalyzerFileReference(generatorAssemblyPath, TestAnalyzerAssemblyLoader.Instance));
+        }
 
         if (!workspace.TryApplyChanges(solution))
         {
