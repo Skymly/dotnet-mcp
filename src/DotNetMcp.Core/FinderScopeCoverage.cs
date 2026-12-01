@@ -96,7 +96,8 @@ public static class FinderScopeCoverage
         Solution solution,
         ISymbol symbol,
         IReadOnlyList<Document> scopeDocuments,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<ProjectId, EvaluatedReferenceInputs?>? evaluated = null)
     {
         ArgumentNullException.ThrowIfNull(solution);
         ArgumentNullException.ThrowIfNull(symbol);
@@ -170,7 +171,7 @@ public static class FinderScopeCoverage
                 // materialized binds OverloadResolutionFailure candidates the
                 // finders do not count, so name it searched-degraded.
                 var degraded = await SearchedDegradedReasonAsync(
-                        project, compilation, cancellationToken)
+                        project, compilation, cancellationToken, evaluated?.Invoke(project.Id))
                     .ConfigureAwait(false);
                 if (degraded is not null)
                 {
@@ -536,8 +537,15 @@ public static class FinderScopeCoverage
     private static async Task<string?> SearchedDegradedReasonAsync(
         Project project,
         Compilation? compilation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        EvaluatedReferenceInputs? evaluated)
     {
+        if (evaluated is not null)
+        {
+            return await EvaluatedDegradedReasonAsync(project, compilation, evaluated, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         if (project.FilePath is null)
         {
             return null;
@@ -620,6 +628,92 @@ public static class FinderScopeCoverage
         }
 
         return null;
+    }
+
+    private static async Task<string?> EvaluatedDegradedReasonAsync(
+        Project project,
+        Compilation? compilation,
+        EvaluatedReferenceInputs inputs,
+        CancellationToken cancellationToken)
+    {
+        if (!inputs.EvaluationSucceeded)
+        {
+            return "was searched but evaluated reference inputs could not be determined; hits from it may be incomplete";
+        }
+
+        if (!inputs.HasActiveReferences && !inputs.HasActivePackageReferences)
+        {
+            return null;
+        }
+
+        compilation ??= await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+        if (compilation is null)
+        {
+            return "was searched but its compilation could not be determined; hits from it may be incomplete";
+        }
+
+        var paths = compilation.References.OfType<PortableExecutableReference>()
+            .Select(reference => reference.FilePath)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Cast<string>()
+            .ToArray();
+
+        if (inputs.HasActivePackageReferences)
+        {
+            if (inputs.AssetsMissing)
+            {
+                if (!inputs.ExpectsPackageCompileReferences)
+                {
+                    return "was searched but package compile assets could not be determined " +
+                        "(project.assets.json missing); hits from it may be incomplete";
+                }
+                return "was searched but its declared package references are absent from the loaded compilation " +
+                    "(project.assets.json missing); hits from it may be incomplete";
+            }
+            if (!inputs.AssetsKnown)
+            {
+                return "was searched but package compile assets could not be determined; hits from it may be incomplete";
+            }
+            foreach (var asset in inputs.PackageCompileAssets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!asset.CandidatePaths.Any(candidate => paths.Any(path => PathsEqual(path, candidate))))
+                {
+                    return $"was searched but package compile asset '{asset.Name}' is absent from the loaded compilation " +
+                        "(stale snapshot or missing package asset); hits from it may be incomplete";
+                }
+            }
+        }
+
+        if (compilation.References.All(reference => reference is not PortableExecutableReference))
+        {
+            return "was searched but its declared references never materialized " +
+                "(no assembly references resolved); hits from it may be incomplete";
+        }
+
+        foreach (var hint in inputs.HintPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!paths.Any(path => PathsEqual(path, hint)))
+            {
+                return $"was searched but a declared <Reference> did not materialize ('{hint}' not found in the loaded compilation); " +
+                    "hits from it may be incomplete";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        try
+        {
+            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), PathComparison);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

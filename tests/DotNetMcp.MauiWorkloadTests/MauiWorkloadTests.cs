@@ -1,11 +1,16 @@
 using System.Diagnostics;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class MauiWorkloadTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public MauiWorkloadTests(ITestOutputHelper output) => _output = output;
+
     [Fact]
     public async Task maui_s5_template_resolves_all_four_tools_from_real_msbuild_workspace()
     {
@@ -17,34 +22,20 @@ public class MauiWorkloadTests
             CopyFixture(source, copy);
             var project = Path.Combine(copy, "fixtures", "MauiPage", "MauiPage.csproj");
             var xaml = Path.Combine(copy, "fixtures", "MauiPage", "MainPage.xaml");
-            var start = new ProcessStartInfo("dotnet")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                ArgumentList = { "build", project, "-c", "Release" },
-            };
-            using (var process = Process.Start(start)!)
-            {
-                var stdout = process.StandardOutput.ReadToEndAsync();
-                var stderr = process.StandardError.ReadToEndAsync();
-                try
-                {
-                    await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
-                }
-                catch
-                {
-                    if (!process.HasExited) process.Kill(entireProcessTree: true);
-                    throw;
-                }
-                Assert.True(process.ExitCode == 0, (await stdout) + (await stderr));
-            }
+            await RunDotnetAsync("build", project, "-c", "Release");
+            var tfm = (await RunDotnetAsync("msbuild", project, "-getProperty:TargetFramework")).Trim();
+            Assert.Equal("net10.0-windows10.0.19041.0", tfm);
 
             var before = await File.ReadAllBytesAsync(project);
             var roots = TrustedRoots.Create([root]);
             await using var fx = new InProcessMcpFixture(roots, new MsBuildSolutionLoader(roots));
             await WorkspaceReady.OpenUntilReadyAsync(fx, project, WorkspaceReady.MsBuildTimeout);
             Assert.Equal(before, await File.ReadAllBytesAsync(project));
+            var projectList = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            Assert.True(projectList.IsError is not true, InProcessMcpFixture.TextOf(projectList));
+            var listedProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projectList).Projects);
+            _output.WriteLine($"dotnet msbuild TargetFramework: {tfm}; workspace_list_projects TargetFramework: {listedProject.TargetFramework}");
+            Assert.Equal(tfm, listedProject.TargetFramework);
             var cls = await fx.Client.CallToolAsync("xaml_resolve_class",
                 new Dictionary<string, object?> { ["path"] = xaml });
             Assert.True(cls.IsError is not true, InProcessMcpFixture.TextOf(cls));
@@ -71,6 +62,73 @@ public class MauiWorkloadTests
         {
             TryDelete(root);
         }
+    }
+
+    [Fact]
+    public async Task maui_workspace_lists_full_tfm_without_generated_editorconfig()
+    {
+        var root = CreateTempDir("tfm");
+        try
+        {
+            var copy = Path.Combine(root, "s5-maui-xaml");
+            CopyFixture(FindS5Root(), copy);
+            var project = Path.Combine(copy, "fixtures", "MauiPage", "MauiPage.csproj");
+            var projectText = await File.ReadAllTextAsync(project);
+            Assert.Contains("<PropertyGroup>", projectText, StringComparison.Ordinal);
+            await File.WriteAllTextAsync(project, projectText.Replace("<PropertyGroup>",
+                "<PropertyGroup>\n    <GenerateMSBuildEditorConfigFile>false</GenerateMSBuildEditorConfigFile>",
+                StringComparison.Ordinal));
+            await RunDotnetAsync("restore", project);
+            var tfm = (await RunDotnetAsync("msbuild", project, "-getProperty:TargetFramework")).Trim();
+            Assert.Equal("net10.0-windows10.0.19041.0", tfm);
+            var roots = TrustedRoots.Create([root]);
+            await using var fx = new InProcessMcpFixture(roots, new MsBuildSolutionLoader(roots));
+            await WorkspaceReady.OpenUntilReadyAsync(fx, project, WorkspaceReady.MsBuildTimeout);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            Assert.NotNull(session);
+            using (session)
+            {
+                var options = Assert.Single(session.Solution.Projects).AnalyzerOptions.AnalyzerConfigOptionsProvider.GlobalOptions;
+                Assert.False(options.TryGetValue("build_property.TargetFramework", out _));
+            }
+            var projectList = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            Assert.True(projectList.IsError is not true, InProcessMcpFixture.TextOf(projectList));
+            var listedProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projectList).Projects);
+            _output.WriteLine($"dotnet msbuild TargetFramework: {tfm}; workspace_list_projects TargetFramework: {listedProject.TargetFramework}");
+            Assert.Equal(tfm, listedProject.TargetFramework);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static async Task<string> RunDotnetAsync(params string[] args)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
+            await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        catch
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
+        }
+        var output = await stdout;
+        Assert.True(process.ExitCode == 0, output + await stderr);
+        return output;
     }
 
     private static string CreateTempDir(string prefix)

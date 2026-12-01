@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using DotNetMcp.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
@@ -62,6 +63,9 @@ public sealed class LoadedSolution : IAsyncDisposable
     /// unresolvedAnalyzerReferences (issue #551) instead of losing the paths with the stubs.
     /// </summary>
     public IReadOnlyDictionary<ProjectId, IReadOnlyList<string>> UnresolvedAnalyzerPaths { get; }
+
+    internal IReadOnlyDictionary<ProjectId, EvaluatedReferenceInputs> EvaluatedReferenceInputs { get; set; } =
+        new Dictionary<ProjectId, EvaluatedReferenceInputs>();
 
     public IReadOnlyCollection<string> TrackedDocumentPaths => _docsByPath.Keys;
 

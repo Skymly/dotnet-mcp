@@ -15,6 +15,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     private readonly FindHitCache _findHits;
     private readonly XamlUsageIndexCache _xamlUsages;
     private readonly IReadOnlyDictionary<ProjectId, IReadOnlyList<string>> _unresolvedAnalyzerPaths;
+    private readonly IReadOnlyDictionary<ProjectId, EvaluatedReferenceInputs> _evaluatedReferences;
     private bool _disposed;
 
     public WorkspaceSession(
@@ -33,6 +34,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         // sources must pass a snapshot captured with trusted roots — never walk disk without roots.
         Solution = solution ?? loaded.Solution;
         _unresolvedAnalyzerPaths = loaded.UnresolvedAnalyzerPaths;
+        _evaluatedReferences = loaded.EvaluatedReferenceInputs;
         Epoch = epoch;
         FSharpSnapshot = fsharpSnapshot ?? new FSharpWorkspaceSnapshot(epoch, []);
         _compilationLru = compilationLru ?? new CompilationLru(compilationLruCapacity);
@@ -62,8 +64,11 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     public IReadOnlyList<string> DeclaredUnresolvedAnalyzerPaths(ProjectId projectId) =>
         _unresolvedAnalyzerPaths.TryGetValue(projectId, out var paths) ? paths : [];
 
+    public EvaluatedReferenceInputs? EvaluatedReferences(ProjectId projectId) =>
+        _evaluatedReferences.TryGetValue(projectId, out var inputs) ? inputs : null;
+
     public IReadOnlyList<ProjectSummaryDto> ListProjects() =>
-        ProjectSummary.FromSolution(Solution);
+        ProjectSummary.FromSolution(Solution, EvaluatedReferences);
 
     public async Task<Compilation> GetCompilationAsync(
         ProjectId projectId,

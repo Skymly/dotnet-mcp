@@ -228,7 +228,7 @@ public sealed partial class RoslynLanguageAdapter
         var documents = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
             .ConfigureAwait(false);
         var unsearched = await FinderScopeCoverage
-            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken)
+            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken, session.EvaluatedReferences)
             .ConfigureAwait(false);
 
         return await PageFinderHitsAsync<CallerLocationItem>(
@@ -320,7 +320,7 @@ public sealed partial class RoslynLanguageAdapter
             var scoped = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
                 .ConfigureAwait(false);
             var scopedUnsearched = await FinderScopeCoverage
-                .UnsearchedProjectsAsync(solution, symbol!, scoped, cancellationToken)
+                .UnsearchedProjectsAsync(solution, symbol!, scoped, cancellationToken, session.EvaluatedReferences)
                 .ConfigureAwait(false);
             return await PageXamlReferenceHitsAsync(
                     session,
@@ -343,7 +343,7 @@ public sealed partial class RoslynLanguageAdapter
         var documents = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
             .ConfigureAwait(false);
         var unsearched = await FinderScopeCoverage
-            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken)
+            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken, session.EvaluatedReferences)
             .ConfigureAwait(false);
 
         var (slice, scanError) = await ScanFinderHitsAsync<ReferenceLocationItem>(

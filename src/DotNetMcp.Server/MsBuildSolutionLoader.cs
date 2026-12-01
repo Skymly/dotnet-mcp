@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -30,6 +31,13 @@ public static class MsBuildBootstrap
                 if (sdkDir is not null)
                 {
                     MSBuildLocator.RegisterMSBuildPath(sdkDir);
+                    if (!AppDomain.CurrentDomain.GetAssemblies().Any(
+                            assembly => assembly.GetName().Name == "Microsoft.Build.Framework"))
+                    {
+                        var frameworkPath = Path.Combine(sdkDir, "Microsoft.Build.Framework.dll");
+                        if (File.Exists(frameworkPath))
+                            AssemblyLoadContext.Default.LoadFromAssemblyPath(frameworkPath);
+                    }
                 }
                 else
                 {
@@ -234,6 +242,18 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         }
 
         await EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+
+        try
+        {
+            loaded.EvaluatedReferenceInputs = EvaluatedReferenceCapture.Capture(
+                loaded.Solution, (loaded.Workspace as MSBuildWorkspace)?.Properties, _trustedRoots, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            await loaded.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         // Only after the gate: the analyzer files are known to sit under trusted or toolchain roots.
         warnings.AddRange(AnalyzerCompilerSkew.Detect(loaded.Solution));
