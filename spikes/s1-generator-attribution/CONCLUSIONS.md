@@ -1,6 +1,6 @@
 # Spike S1 结论：源生成器归因技术路线
 
-验证环境：Roslyn **5.6.0**、MSBuildWorkspace、Windows、CommunityToolkit.Mvvm 8.4。测试：`dotnet test` 于本目录（9/9 通过）。
+历史验证环境：Roslyn **5.6.0**、MSBuildWorkspace、Windows、CommunityToolkit.Mvvm 8.4。历史测试：`dotnet test` 于本目录（9/9）；新对账与干净构建验证见 Q3。
 
 ## 总览推荐
 
@@ -41,7 +41,8 @@ MSBuildWorkspace（SampleApp）示例：
 ### Q3 — 自建 driver 等价性
 
 - 从 `AnalyzerReferences.GetGenerators(C#)` 建 `CSharpGeneratorDriver`，传入 `project.ParseOptions` 与 `AnalyzerConfigOptionsProvider`
-- SampleApp：**workspace 10 篇 ↔ driver 10 源，内容 100% 对账成功**
+- 历史 SampleApp 观察：workspace 10 篇 ↔ driver 10 源，内容 100% 对账成功；当时的单向检查不能证明身份和重数一致。Q3 现分别收集两侧 `(Assembly, Type, Hint, Text)` 并按完整序列（含重数）比较。
+- 新的干净导出实测：Debug 下两侧均为 10 条，完整序列相等；错误身份、多一条、重复一条替代缺失项均被拒绝。另在无 Debug 产物的 Release 导出验证同样的对账和碰撞 fixture。
 - 差异风险点：未对齐的 additional files / 全局 analyzer config / 生成器依赖的 MSBuild 项；本 fixture 下未见分叉
 
 ### Q4 — HintName 冲突

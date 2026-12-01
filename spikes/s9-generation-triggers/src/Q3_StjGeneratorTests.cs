@@ -53,10 +53,15 @@ public class Q3_StjGeneratorTests
 
         // The generator emits real members into the same partial class.
         Assert.NotEmpty(generatedMembers);
-        // Generated members are NOT partial members — member-level pairing doesn't apply;
-        // the trigger is the attribute on the containing type's handwritten declaration.
-        Assert.All(generatedMembers.OfType<IPropertySymbol>(),
-            p => Assert.Null(p.PartialDefinitionPart));
+        var properties = generatedMembers.OfType<IPropertySymbol>().ToArray();
+        Assert.NotEmpty(properties);
+        Assert.All(properties, p =>
+        {
+            Assert.Null(p.PartialDefinitionPart);
+            Assert.Null(p.PartialImplementationPart);
+            Assert.False(p.IsPartialDefinition);
+        });
+        _output.WriteLine($"generated non-partial properties: {properties.Length}");
     }
 
     [Fact]

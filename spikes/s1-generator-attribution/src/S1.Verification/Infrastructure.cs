@@ -79,7 +79,13 @@ internal sealed class WorkspaceSession : IAsyncDisposable
     {
         MsBuildBootstrap.EnsureRegistered();
 
-        var workspace = MSBuildWorkspace.Create();
+        var configuration = typeof(WorkspaceSession).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .Single(attribute => attribute.Key == "S1Configuration").Value
+            ?? throw new InvalidOperationException("Missing S1 build configuration.");
+        var workspace = MSBuildWorkspace.Create(new Dictionary<string, string>
+        {
+            ["Configuration"] = configuration
+        });
 #pragma warning disable CS0618 // WorkspaceFailed obsolete in 5.x; fine for spike diagnostics
         workspace.WorkspaceFailed += (_, e) =>
             Debug.WriteLine($"[MSBuildWorkspace] {e.Diagnostic.Kind}: {e.Diagnostic.Message}");
