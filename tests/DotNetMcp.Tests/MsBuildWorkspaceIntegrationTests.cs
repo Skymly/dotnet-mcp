@@ -503,49 +503,56 @@ public class MsBuildWorkspaceIntegrationTests
     [Fact]
     public async Task workspace_open_generator_host_unbuilt_analyzer_reference_surfaces_declared_path()
     {
-        // Issue #551: the fixture declares <ProjectReference OutputItemType="Analyzer"> to
-        // CustomGenerator, and the fixture copy carries no build output — MSBuild declares
-        // the analyzer path but Roslyn cannot materialize the assembly. The tool must
-        // surface that declared path instead of a silent empty generator list.
-        var project = Path.Combine(FixturesRoot, "GeneratorHost", "GeneratorHost.csproj");
-        Assert.True(File.Exists(project), $"Missing fixture: {project}");
-        Assert.True(File.Exists(
-            Path.Combine(FixturesRoot, "CustomGenerator", "CustomGenerator.csproj")),
-            "Missing fixture: CustomGenerator.csproj");
+        var root = CreateTempDir("unbuilt-generator");
+        try
+        {
+            CopyFixtureDirectory(Path.Combine(FixturesRoot, "GeneratorHost"), Path.Combine(root, "GeneratorHost"));
+            CopyFixtureDirectory(Path.Combine(FixturesRoot, "CustomGenerator"), Path.Combine(root, "CustomGenerator"));
+            var project = Path.Combine(root, "GeneratorHost", "GeneratorHost.csproj");
+            var generatorProject = Path.Combine(root, "CustomGenerator", "CustomGenerator.csproj");
+            var projectBytes = await File.ReadAllBytesAsync(project);
+            var generatorProjectBytes = await File.ReadAllBytesAsync(generatorProject);
 
-        await using var fx = new InProcessMcpFixture(TrustedRoots.Create([FixturesRoot]));
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]));
 
-        var open = await fx.Client.CallToolAsync(
-            "workspace_open",
-            new Dictionary<string, object?> { ["path"] = project });
-        Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
-        await WorkspaceReady.WaitUntilReadyAsync(fx, WorkspaceReady.MsBuildTimeout);
+            var open = await fx.Client.CallToolAsync(
+                "workspace_open",
+                new Dictionary<string, object?> { ["path"] = project });
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+            await WorkspaceReady.WaitUntilReadyAsync(fx, WorkspaceReady.MsBuildTimeout);
+            Assert.Equal(projectBytes, await File.ReadAllBytesAsync(project));
+            Assert.Equal(generatorProjectBytes, await File.ReadAllBytesAsync(generatorProject));
 
-        var list = await fx.Client.CallToolAsync(
-            "workspace_list_projects",
-            new Dictionary<string, object?>());
-        Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
-        var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list);
-        var hostId = Assert.Single(projects.Projects, p =>
-            p.Name.Contains("GeneratorHost", StringComparison.OrdinalIgnoreCase)).ProjectId;
+            var list = await fx.Client.CallToolAsync(
+                "workspace_list_projects",
+                new Dictionary<string, object?>());
+            Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
+            var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list);
+            var hostId = Assert.Single(projects.Projects, p =>
+                p.Name.Contains("GeneratorHost", StringComparison.OrdinalIgnoreCase)).ProjectId;
 
-        var result = await fx.Client.CallToolAsync(
-            "project_list_generators",
-            new Dictionary<string, object?> { ["projectId"] = hostId });
-        Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
-        var body = InProcessMcpFixture.Deserialize<ProjectListGeneratorsResultDto>(result);
+            var result = await fx.Client.CallToolAsync(
+                "project_list_generators",
+                new Dictionary<string, object?> { ["projectId"] = hostId });
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            var body = InProcessMcpFixture.Deserialize<ProjectListGeneratorsResultDto>(result);
 
-        var unresolved = Assert.Single(body.UnresolvedAnalyzerReferences!);
-        Assert.EndsWith("CustomGenerator.dll", unresolved, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(
-            Path.Combine("CustomGenerator", "bin"),
-            unresolved,
-            StringComparison.OrdinalIgnoreCase);
-        Assert.False(File.Exists(unresolved), $"Expected an unbuilt analyzer path, found: {unresolved}");
-        Assert.DoesNotContain(body.Generators, g =>
-            string.Equals(g.AssemblyName, "CustomGenerator", StringComparison.Ordinal));
-        Assert.False(string.IsNullOrWhiteSpace(body.Message));
-        Assert.Contains("unresolvedAnalyzerReferences", body.Message, StringComparison.Ordinal);
+            var unresolved = Assert.Single(body.UnresolvedAnalyzerReferences!);
+            Assert.EndsWith("CustomGenerator.dll", unresolved, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(
+                Path.Combine("CustomGenerator", "bin"),
+                unresolved,
+                StringComparison.OrdinalIgnoreCase);
+            Assert.False(File.Exists(unresolved), $"Expected an unbuilt analyzer path, found: {unresolved}");
+            Assert.DoesNotContain(body.Generators, g =>
+                string.Equals(g.AssemblyName, "CustomGenerator", StringComparison.Ordinal));
+            Assert.False(string.IsNullOrWhiteSpace(body.Message));
+            Assert.Contains("unresolvedAnalyzerReferences", body.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
     }
 
     [Fact]
@@ -1066,6 +1073,24 @@ public class MsBuildWorkspaceIntegrationTests
             });
         Assert.True(resolved.IsError is not true, InProcessMcpFixture.TextOf(resolved));
         return InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(resolved).Handle;
+    }
+
+    private static void CopyFixtureDirectory(string source, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var file in Directory.GetFiles(source))
+        {
+            File.Copy(file, Path.Combine(dest, Path.GetFileName(file)));
+        }
+
+        foreach (var dir in Directory.GetDirectories(source))
+        {
+            var name = Path.GetFileName(dir);
+            if (name is not ("bin" or "obj"))
+            {
+                CopyFixtureDirectory(dir, Path.Combine(dest, name));
+            }
+        }
     }
 
     private static void CopyDirectory(string source, string dest)
