@@ -77,7 +77,7 @@ public class EpochFSharpSnapshotSeamTests
             Assert.Equal(driftText, await File.ReadAllTextAsync(path));
 
             watcher.Hold();
-            var write = fx.WorkspaceHost.WriteDeclaredPaths([new WorkspaceEditDocument(path, driftText, writeText)]);
+            var write = fx.WorkspaceHost.WriteDeclaredPaths([new WorkspaceEditDocument(path, driftText, writeText)], drift.Epoch);
             Assert.Null(write.Error);
             Assert.Equal(epochBefore + 2, write.Value);
             await watcher.WaitForSourceAsync();

@@ -21,11 +21,17 @@ public class FileTextCodecTests
             var (text, encoding) = FileTextCodec.Read(path);
             Assert.Equal("hello", text);
             Assert.True(encoding.GetPreamble().Length > 0);
-            FileTextCodec.Write(path, "hello-new", encoding);
+            var original = File.ReadAllBytes(path);
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                var result = FileTextCodec.CompareAndWrite(stream, original, FileTextCodec.Encode("hello-new", encoding));
+                Assert.True(result.Written);
+            }
             var bytes = File.ReadAllBytes(path);
             Assert.Equal(0xEF, bytes[0]);
             Assert.Equal(0xBB, bytes[1]);
             Assert.Equal(0xBF, bytes[2]);
+            Assert.Equal("hello-new", File.ReadAllText(path));
         }
         finally
         {
@@ -54,6 +60,54 @@ public class FileTextCodecTests
         Assert.True(FileTextCodec.TryReadLossless(utf16, out var utf16Text, out var utf16Encoding));
         Assert.Equal("hello", utf16Text);
         Assert.Equal(0xFF, utf16Encoding.GetPreamble()[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void partial_write_uses_same_handle_to_restore_or_reports_uncertainty(bool failRestore)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-enc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "a.cs");
+        var original = Encoding.UTF8.GetBytes("ABCDEFGHI");
+        var replacement = Encoding.UTF8.GetBytes("1234567890");
+        try
+        {
+            File.WriteAllBytes(path, original);
+            FileTextCodec.CompareWriteResult result;
+            using (var stream = new PartialWriteStream(path, failRestore))
+            {
+                result = FileTextCodec.CompareAndWrite(stream, original, replacement);
+            }
+            Assert.True(result.Matched);
+            Assert.False(result.Written);
+            Assert.Equal(failRestore, result.Uncertain);
+            Assert.IsType<IOException>(result.Error);
+            Assert.Equal(failRestore ? Encoding.UTF8.GetBytes("123DEFGHI") : original, File.ReadAllBytes(path));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private sealed class PartialWriteStream(string path, bool failRestore)
+        : FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)
+    {
+        private bool _failed;
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                base.Write(buffer[..3]);
+                throw new IOException("injected partial write");
+            }
+            if (failRestore) throw new IOException("injected restore failure");
+            base.Write(buffer);
+        }
     }
 }
 

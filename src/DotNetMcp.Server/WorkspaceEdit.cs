@@ -67,7 +67,7 @@ public sealed class WorkspaceEdit
         _observedGeneration = writer.Generation;
     }
 
-    public WorkspaceEditOutcome<WorkspaceEditPreview> Preview(WorkspaceEditDraft draft)
+    public WorkspaceEditOutcome<WorkspaceEditPreview> Preview(WorkspaceEditDraft draft, long sourceEpoch)
     {
         ArgumentNullException.ThrowIfNull(draft);
         ArgumentNullException.ThrowIfNull(draft.Documents);
@@ -87,7 +87,7 @@ public sealed class WorkspaceEdit
         var now = _time.GetUtcNow();
         var preview = new WorkspaceEditPreview(
             PreviewId: Convert.ToHexString(Guid.NewGuid().ToByteArray())[..16].ToLowerInvariant(),
-            Epoch: _writer.CurrentEpoch,
+            Epoch: sourceEpoch,
             ExpiresAt: now + _ttl,
             Kind: draft.Kind,
             Documents: draft.Documents,
@@ -97,14 +97,23 @@ public sealed class WorkspaceEdit
         {
             DropIfGenerationChangedUnlocked();
             SweepExpiredUnlocked(now);
+            if (sourceEpoch != _writer.CurrentEpoch)
+            {
+                return Fail<WorkspaceEditPreview>(
+                    PolicyErrorCodes.PreviewEpochMismatch,
+                    "The preview was built on a previous workspace Epoch.",
+                    "Call " + Tools(draft.Kind).Preview + " on the current snapshot to obtain a fresh preview.");
+            }
             _items[preview.PreviewId] = new Stored(preview, _observedGeneration);
         }
 
         return new WorkspaceEditOutcome<WorkspaceEditPreview>(preview, null);
     }
 
-    public WorkspaceEditOutcome<WorkspaceEditApplied> Apply(string previewId, WorkspaceEditKind kind)
+    public WorkspaceEditOutcome<WorkspaceEditApplied> Apply(
+        string previewId, WorkspaceEditKind kind, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var tools = Tools(kind);
 
         if (string.IsNullOrWhiteSpace(previewId))
@@ -158,48 +167,60 @@ public sealed class WorkspaceEdit
             _items.Remove(previewId);
         }
 
-        foreach (var document in stored.Preview.Documents)
+        try
         {
-            if (!_trustedRoots.Contains(document.Path))
+            foreach (var document in stored.Preview.Documents)
             {
-                _audit?.PathPolicyDenied(tools.Apply, document.Path);
-                Restore(stored);
-                return Fail<WorkspaceEditApplied>(
-                    PolicyErrorCodes.PathOutsideTrustedRoots,
-                    "A preview document is outside trusted roots; nothing was written.",
-                    "Re-open the workspace under a trusted root that contains every preview path.");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_trustedRoots.Contains(document.Path))
+                {
+                    _audit?.PathPolicyDenied(tools.Apply, document.Path);
+                    Restore(stored);
+                    return Fail<WorkspaceEditApplied>(
+                        PolicyErrorCodes.PathOutsideTrustedRoots,
+                        "A preview document is outside trusted roots; nothing was written.",
+                        "Re-open the workspace under a trusted root that contains every preview path.");
+                }
+
+                if (!_writer.PathExists(document.Path))
+                {
+                    Restore(stored);
+                    return Fail<WorkspaceEditApplied>(
+                        PolicyErrorCodes.PreviewTargetMissing,
+                        "A preview document no longer exists on disk; nothing was written.",
+                        "Call " + tools.Preview + " again on the current snapshot.");
+                }
             }
 
-            if (!_writer.PathExists(document.Path))
+            var written = _writer.WriteDeclaredPaths(stored.Preview.Documents, stored.Preview.Epoch, cancellationToken);
+            if (written.Error is not null)
             {
-                Restore(stored);
-                return Fail<WorkspaceEditApplied>(
-                    PolicyErrorCodes.PreviewTargetMissing,
-                    "A preview document no longer exists on disk; nothing was written.",
-                    "Call " + tools.Preview + " again on the current snapshot.");
+                if (written.Error.Error == PolicyErrorCodes.PathOutsideTrustedRoots)
+                {
+                    _audit?.PathPolicyDenied(tools.Apply, written.DeniedPath);
+                }
+
+                if (written.Error.Error != PolicyErrorCodes.WorkspaceEditRollbackIncomplete)
+                {
+                    Restore(stored);
+                }
+                var error = MapApplyError(written.Error, kind, tools);
+                return new WorkspaceEditOutcome<WorkspaceEditApplied>(null, error);
             }
+
+            return new WorkspaceEditOutcome<WorkspaceEditApplied>(
+                new WorkspaceEditApplied(
+                    stored.Preview.PreviewId,
+                    written.Value,
+                    stored.Preview.Documents.Select(static d => d.Path).ToArray(),
+                    stored.Preview.InvalidatedHandles),
+                null);
         }
-
-        var written = _writer.WriteDeclaredPaths(stored.Preview.Documents);
-        if (written.Error is not null)
+        catch (OperationCanceledException)
         {
-            if (written.Error.Error == PolicyErrorCodes.PathOutsideTrustedRoots)
-            {
-                _audit?.PathPolicyDenied(tools.Apply, written.DeniedPath);
-            }
-
             Restore(stored);
-            var error = MapApplyError(written.Error, kind, tools);
-            return new WorkspaceEditOutcome<WorkspaceEditApplied>(null, error);
+            throw;
         }
-
-        return new WorkspaceEditOutcome<WorkspaceEditApplied>(
-            new WorkspaceEditApplied(
-                stored.Preview.PreviewId,
-                written.Value,
-                stored.Preview.Documents.Select(static d => d.Path).ToArray(),
-                stored.Preview.InvalidatedHandles),
-            null);
     }
 
     private static PolicyErrorDto MapApplyError(PolicyErrorDto error, WorkspaceEditKind kind, (string Preview, string Apply) tools)
@@ -248,6 +269,11 @@ public sealed class WorkspaceEdit
             }
 
             if (stored.Preview.ExpiresAt <= _time.GetUtcNow())
+            {
+                return;
+            }
+
+            if (stored.Preview.Epoch != _writer.CurrentEpoch)
             {
                 return;
             }

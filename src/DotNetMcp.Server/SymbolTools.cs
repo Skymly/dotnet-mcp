@@ -568,7 +568,7 @@ public sealed class SymbolTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.RenamePreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles));
+            draft.InvalidatedHandles), session!.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -628,7 +628,7 @@ public sealed class SymbolTools
             return Task.FromResult(notReady!);
         }
 
-        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RenamePreview);
+        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RenamePreview, cancellationToken);
         if (applied.Error is not null)
         {
             return Task.FromResult(McpToolEnvelope.ErrorResult(applied.Error));
@@ -985,5 +985,4 @@ public sealed class SymbolTools
         InteropKind = summary.InteropKind
     };
 }
-
 

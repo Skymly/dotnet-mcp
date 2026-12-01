@@ -73,7 +73,7 @@ public class DisposeWriteLockSeamTests
             var afterDrift = host.CheckDrift();
             Assert.Contains("workspace_status", afterDrift.SuggestedAction, StringComparison.OrdinalIgnoreCase);
 
-            var afterWrite = host.WriteDeclaredPaths([]);
+            var afterWrite = host.WriteDeclaredPaths([], host.CurrentEpoch);
             Assert.Equal(PolicyErrorCodes.WorkspaceNotReady, afterWrite.Error?.Error);
         }
         finally

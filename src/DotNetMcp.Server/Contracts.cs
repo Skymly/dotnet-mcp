@@ -56,6 +56,7 @@ public static class PolicyErrorCodes
     public const string SourceEncodingRefused = "SourceEncodingRefused";
     public const string RenameApplyFailed = "RenameApplyFailed";
     public const string WorkspaceEditApplyFailed = "WorkspaceEditApplyFailed";
+    public const string WorkspaceEditRollbackIncomplete = "WorkspaceEditRollbackIncomplete";
     public const string DiagnosticNotFound = "DiagnosticNotFound";
     public const string DiagnosticAmbiguous = "DiagnosticAmbiguous";
     public const string FixLanguageNotSupported = "FixLanguageNotSupported";
@@ -112,6 +113,7 @@ public sealed record PolicyErrorDto
     public required string Error { get; init; }
     public required string Message { get; init; }
     public required string SuggestedAction { get; init; }
+    public IReadOnlyList<string>? AffectedPaths { get; init; }
 }
 
 /// <summary>
@@ -663,4 +665,3 @@ public sealed record SymbolApplyRefactoringResultDto
     public required IReadOnlyList<string> WrittenPaths { get; init; }
     public required IReadOnlyList<string> InvalidatedHandles { get; init; }
 }
-

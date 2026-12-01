@@ -100,7 +100,7 @@ public sealed class SymbolRefactoringTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.RefactoringPreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles));
+            draft.InvalidatedHandles), session!.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -136,7 +136,7 @@ public sealed class SymbolRefactoringTools
             return Task.FromResult(notReady!);
         }
 
-        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RefactoringPreview);
+        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RefactoringPreview, cancellationToken);
         if (applied.Error is not null)
         {
             return Task.FromResult(McpToolEnvelope.ErrorResult(applied.Error));
