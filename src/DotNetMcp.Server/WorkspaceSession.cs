@@ -140,22 +140,26 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     public static FSharpWorkspaceSnapshot CaptureFSharpSnapshot(
         Solution solution,
         long epoch,
-        TrustedRoots? trustedRoots)
+        TrustedRoots? trustedRoots,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var projects = new List<FSharpProjectSnapshot>();
         var dependencyGraph = solution.GetProjectDependencyGraph();
         foreach (var project in solution.Projects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!IsFSharpProject(project))
             {
                 continue;
             }
 
-            var documents = ReadFSharpDocuments(project, trustedRoots);
+            var documents = ReadFSharpDocuments(project, trustedRoots, cancellationToken);
             var defines = string.IsNullOrWhiteSpace(project.FilePath)
                 ? Array.Empty<string>()
                 : FSharpProjectFile.ReadDefines(project.FilePath);
-            var references = ReadCompilerReferences(project);
+            cancellationToken.ThrowIfCancellationRequested();
+            var references = ReadCompilerReferences(project, cancellationToken);
             var dependents = dependencyGraph
                 .GetProjectsThatTransitivelyDependOnThisProject(project.Id)
                 .Select(id => solution.GetProject(id))
@@ -170,7 +174,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
                 .Where(other => other is not null && IsFSharpProject(other))
                 .Select(other => new FSharpProjectReference(
                     other!.Id.Id.ToString("D"),
-                    FSharpReferenceOutputKey(other)))
+                    FSharpReferenceOutputKey(other, cancellationToken)))
                 .ToArray();
             projects.Add(new FSharpProjectSnapshot(
                 project.Id.Id.ToString("D"),
@@ -189,7 +193,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
     private readonly record struct CompilerReferenceSet(IReadOnlyList<string> Paths, IReadOnlyList<string> MissingOutputs);
 
-    private static CompilerReferenceSet ReadCompilerReferences(Project project)
+    private static CompilerReferenceSet ReadCompilerReferences(Project project, CancellationToken cancellationToken)
     {
         var paths = new List<string>();
         var missing = new List<string>();
@@ -221,6 +225,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var metadata in project.MetadataReferences)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (metadata is PortableExecutableReference pe)
             {
                 Add(pe.FilePath);
@@ -229,6 +234,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var reference in project.ProjectReferences)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var other = project.Solution.GetProject(reference.ProjectId);
             if (other is not null && IsFSharpProject(other))
             {
@@ -239,7 +245,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
             var before = paths.Count;
             Add(other?.OutputFilePath);
-            Add(FindBuiltOutput(other));
+            Add(FindBuiltOutput(other, cancellationToken));
             if (paths.Count == before)
             {
                 var name = string.IsNullOrWhiteSpace(other?.Name)
@@ -254,13 +260,14 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var other in project.Solution.Projects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (other.Id == project.Id || IsFSharpProject(other))
             {
                 continue;
             }
 
             Add(other.OutputFilePath);
-            Add(FindBuiltOutput(other));
+            Add(FindBuiltOutput(other, cancellationToken));
         }
 
         return new CompilerReferenceSet(paths, missing);
@@ -268,7 +275,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
     /// <summary>The `-r:` / FSharpReferencedProject key for a referenced F# project. The
     /// file need not exist — route A replaces the path with in-memory project options.</summary>
-    private static string FSharpReferenceOutputKey(Project project)
+    private static string FSharpReferenceOutputKey(Project project, CancellationToken cancellationToken)
     {
         try
         {
@@ -281,7 +288,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         {
         }
 
-        var built = FindBuiltOutput(project);
+        var built = FindBuiltOutput(project, cancellationToken);
         if (built is not null)
         {
             return built;
@@ -299,7 +306,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         }
     }
 
-    private static string? FindBuiltOutput(Project? project)
+    private static string? FindBuiltOutput(Project? project, CancellationToken cancellationToken)
     {
         if (project?.FilePath is null)
         {
@@ -316,9 +323,12 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         try
         {
             return Directory.EnumerateFiles(bin, name, SearchOption.AllDirectories)
-                .Where(static p =>
-                    p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) is false &&
-                    p.Contains($"{Path.DirectorySeparatorChar}ref{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) is false)
+                .Where(p =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) is false &&
+                        p.Contains($"{Path.DirectorySeparatorChar}ref{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) is false;
+                })
                 .OrderByDescending(File.GetLastWriteTimeUtc)
                 .FirstOrDefault();
         }
@@ -334,7 +344,8 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
     private static IReadOnlyList<FSharpDocumentSnapshot> ReadFSharpDocuments(
         Project project,
-        TrustedRoots? trustedRoots)
+        TrustedRoots? trustedRoots,
+        CancellationToken cancellationToken)
     {
         var documents = new List<FSharpDocumentSnapshot>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -367,6 +378,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var document in project.Documents)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (document.FilePath is null ||
                 IsGeneratedCompilePath(document.FilePath) ||
                 IsDeletedFromExistingDirectory(document.FilePath) ||
@@ -378,7 +390,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
             if (!document.TryGetText(out var sourceText))
             {
-                sourceText = document.GetTextAsync(CancellationToken.None).GetAwaiter().GetResult();
+                sourceText = document.GetTextAsync(cancellationToken).GetAwaiter().GetResult();
             }
 
             Add(document.FilePath, sourceText.ToString(), requireTrusted: false);
@@ -394,8 +406,9 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         if (!string.IsNullOrWhiteSpace(project.FilePath))
         {
-            foreach (var compilePath in FSharpProjectFile.ReadCompilePaths(project.FilePath))
+            foreach (var compilePath in FSharpProjectFile.ReadCompilePaths(project.FilePath, cancellationToken))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!TryReadTrustedFsFile(compilePath, trustedRoots, out var full, out var text))
                 {
                     continue;
@@ -432,6 +445,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var existing in documents.ToArray())
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var dir = Path.GetDirectoryName(existing.Path);
             while (!string.IsNullOrWhiteSpace(dir))
             {
@@ -452,6 +466,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
         foreach (var root in roots)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!Directory.Exists(root) || IsReparsePoint(root))
             {
                 continue;
@@ -460,7 +475,8 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
             EnumerateFsFilesSkippingSymlinkDirs(
                 root,
                 trustedRoots,
-                (path, text) => Add(path, text, requireTrusted: false));
+                (path, text) => Add(path, text, requireTrusted: false),
+                cancellationToken);
         }
 
         return documents;
@@ -469,12 +485,14 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     private static void EnumerateFsFilesSkippingSymlinkDirs(
         string root,
         TrustedRoots? trustedRoots,
-        Action<string, string> add)
+        Action<string, string> add,
+        CancellationToken cancellationToken)
     {
         var stack = new Stack<string>();
         stack.Push(root);
         while (stack.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var dir = stack.Pop();
             if (IsReparsePoint(dir))
             {
@@ -493,6 +511,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
             foreach (var path in files)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var relative = Path.GetRelativePath(root, path);
                 if (relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                         .Any(part => part.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
@@ -521,6 +540,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
 
             foreach (var sub in subdirs)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var name = Path.GetFileName(sub);
                 if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("obj", StringComparison.OrdinalIgnoreCase))
@@ -614,4 +634,3 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         }
     }
 }
-

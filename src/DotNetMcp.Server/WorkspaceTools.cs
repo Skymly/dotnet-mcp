@@ -130,8 +130,7 @@ public sealed class WorkspaceTools
             return notReady!;
         }
 
-        return McpToolEnvelope.OkResult(_workspaceHost.CheckDrift());
+        return McpToolEnvelope.OkResult(_workspaceHost.CheckDrift(cancellationToken));
     }
 }
-
 

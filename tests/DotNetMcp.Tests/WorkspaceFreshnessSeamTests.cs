@@ -7,6 +7,175 @@ namespace DotNetMcp.Tests;
 public class WorkspaceFreshnessSeamTests
 {
     [Fact]
+    public async Task real_watcher_reloads_added_and_renamed_compile_items()
+    {
+        var root = CreateTempDir("membership");
+        var dir = Directory.CreateDirectory(Path.Combine(root, "project")).FullName;
+        var project = Path.Combine(dir, "App.csproj");
+        var original = Path.Combine(dir, "Original.cs");
+        var nested = Directory.CreateDirectory(Path.Combine(dir, "nested")).FullName;
+        var added = Path.Combine(nested, "Added.cs");
+        var renamed = Path.Combine(dir, "Renamed.cs");
+        await File.WriteAllTextAsync(project, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        await File.WriteAllTextAsync(original, "namespace Fresh; public class Original { }");
+        try
+        {
+            var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
+            var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                ArgumentList = { "restore", project, "--source", feed, "-p:NuGetAudit=false", "--nologo" }
+            };
+            using (var process = System.Diagnostics.Process.Start(start)!)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
+                Assert.True(process.ExitCode == 0, await stdout + await stderr);
+            }
+
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                workspaceHostOptions: new WorkspaceHostOptions { Debounce = TimeSpan.FromMilliseconds(100) });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, project, WorkspaceReady.MsBuildTimeout);
+            Assert.True((await ResolveAsync(fx, "Fresh.Original")).IsError is not true);
+            var generation = fx.WorkspaceHost.Generation;
+            var epoch = fx.WorkspaceHost.CurrentEpoch;
+            foreach (var ignored in new[] { Path.Combine(dir, "obj", "Ignored.cs"), Path.Combine(dir, "bin", "Ignored.cs"), Path.Combine(root, "Sibling.cs") })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(ignored)!);
+                await File.WriteAllTextAsync(ignored, "public class Ignored { }");
+                fx.WorkspaceHost.ApplyChangedPaths([ignored]);
+            }
+            Assert.Equal(generation, fx.WorkspaceHost.Generation);
+
+            await File.WriteAllTextAsync(added, "namespace Fresh; public class Added { }");
+            await WaitForResolvedAsync(fx, "Fresh.Added", epoch);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var afterAdd));
+            using (afterAdd!)
+            {
+                Assert.Single(afterAdd!.Solution.GetDocumentIdsWithFilePath(added));
+            }
+
+            epoch = fx.WorkspaceHost.CurrentEpoch;
+            File.Move(original, renamed);
+            await File.WriteAllTextAsync(renamed, "namespace Fresh; public class Renamed { }");
+            await WaitForResolvedAsync(fx, "Fresh.Renamed", epoch);
+            Assert.True((await ResolveAsync(fx, "Fresh.Original")).IsError is true);
+            Assert.False(File.Exists(original));
+            Assert.Contains("class Renamed", await File.ReadAllTextAsync(renamed), StringComparison.Ordinal);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var afterRename));
+            using (afterRename!)
+            {
+                Assert.Empty(afterRename!.Solution.GetDocumentIdsWithFilePath(original));
+                Assert.Single(afterRename.Solution.GetDocumentIdsWithFilePath(renamed));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static ValueTask<ModelContextProtocol.Protocol.CallToolResult> ResolveAsync(InProcessMcpFixture fx, string name) =>
+        fx.Client.CallToolAsync("symbol_resolve", new Dictionary<string, object?> { ["name"] = name });
+
+    private static async Task WaitForResolvedAsync(InProcessMcpFixture fx, string name, long previousEpoch)
+    {
+        var deadline = DateTime.UtcNow + WorkspaceReady.MsBuildTimeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (fx.WorkspaceHost.CurrentEpoch > previousEpoch && fx.WorkspaceHost.GetStatus().Phase == "ready")
+            {
+                var result = await ResolveAsync(fx, name);
+                if (result.IsError is not true)
+                {
+                    return;
+                }
+            }
+            await Task.Delay(50);
+        }
+        Assert.Fail($"Timed out waiting for {name} after epoch {previousEpoch}; status={fx.WorkspaceHost.GetStatus().Phase}, epoch={fx.WorkspaceHost.CurrentEpoch}");
+    }
+
+    [Fact]
+    public async Task check_drift_reports_missing_tracked_source_with_reload_guidance()
+    {
+        var root = CreateTempDir("missing-source");
+        var project = Path.Combine(root, "SampleLib.csproj");
+        await File.WriteAllTextAsync(project, "<Project />");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                FakeSolutionLoader.ImmediateWithSymbolsOnDisk(root),
+                new WorkspaceHostOptions { FileWatcher = new ManualWorkspaceFileWatcher() });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, project);
+            var epoch = fx.WorkspaceHost.CurrentEpoch;
+            var source = Path.Combine(root, "Calculator.cs");
+            File.Delete(source);
+            var result = await fx.Client.CallToolAsync("workspace_check_drift", new Dictionary<string, object?>());
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            var drift = InProcessMcpFixture.Deserialize<WorkspaceCheckDriftResultDto>(result);
+            Assert.Contains(drift.Drifted, d => PathPolicy.Comparer.Equals(d.Path, source)
+                && d.Kind == "MissingOnDisk" && !d.Repaired);
+            Assert.Contains("workspace_open", drift.SuggestedAction, StringComparison.Ordinal);
+            Assert.Equal(epoch, drift.Epoch);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task real_watcher_observes_empty_project_outside_solution_directory()
+    {
+        var root = CreateTempDir("empty-project");
+        var solutionDir = Directory.CreateDirectory(Path.Combine(root, "solution")).FullName;
+        var projectDir = Directory.CreateDirectory(Path.Combine(root, "project")).FullName;
+        var solution = Path.Combine(solutionDir, "App.slnx");
+        var project = Path.Combine(projectDir, "Empty.csproj");
+        var source = Path.Combine(projectDir, "New.cs");
+        await File.WriteAllTextAsync(solution, "<Solution><Project Path=\"../project/Empty.csproj\" /></Solution>");
+        await File.WriteAllTextAsync(project, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        try
+        {
+            var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
+            var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                ArgumentList = { "restore", project, "--source", feed, "-p:NuGetAudit=false", "--nologo" }
+            };
+            using (var process = System.Diagnostics.Process.Start(start)!)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
+                Assert.True(process.ExitCode == 0, await stdout + await stderr);
+            }
+
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                workspaceHostOptions: new WorkspaceHostOptions { Debounce = TimeSpan.FromMilliseconds(100) });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution, WorkspaceReady.MsBuildTimeout);
+            var epoch = fx.WorkspaceHost.CurrentEpoch;
+            await File.WriteAllTextAsync(source, "namespace Fresh; public class New { }");
+            await WaitForResolvedAsync(fx, "Fresh.New", epoch);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            using (session!)
+            {
+                Assert.Single(session!.Solution.GetDocumentIdsWithFilePath(source));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
     public async Task session_snapshot_stays_frozen_after_loaded_solution_mutates()
     {
         var dir = CreateTempDir("snap");
