@@ -6,6 +6,108 @@ namespace DotNetMcp.Tests;
 public class XamlDiagnosticsSeamTests
 {
     [Fact]
+    public async Task zero_budget_preserves_binding_semantics_for_fully_qualified_datatype()
+    {
+        var root = CreateTempDir("zero-binding");
+        var solution = Path.Combine(root, "App.slnx");
+        var axaml = Path.Combine(root, "MainWindow.axaml");
+        const string text = """
+            <Window xmlns="urn:test-no-mapping"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="SampleApp.MainWindow"
+                    x:DataType="SampleApp.Customer">
+                <TextBlock Text="{Binding MissingFirst}" />
+                <TextBlock Text="{Binding Name}" />
+            </Window>
+            """;
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        await File.WriteAllTextAsync(axaml, text);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TestTrustedRoots.Create(root), FakeSolutionLoader.ImmediateWithAvalonia(),
+                softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = TimeSpan.Zero });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var all = new List<DiagnosticItemDto>();
+            string? cursor = null;
+            for (var i = 0; i < 30; i++)
+            {
+                var response = await fx.Client.CallToolAsync("xaml_diagnostics",
+                    new Dictionary<string, object?> { ["path"] = axaml, ["limit"] = 1, ["cursor"] = cursor });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(response);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+            }
+            Assert.Null(cursor);
+            var binding = Assert.Single(all, item => item.Id == "XAML0003");
+            Assert.Contains("MissingFirst", binding.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(all, item => item.Id == "XAML0005");
+            var start = text.IndexOf("Text=", StringComparison.Ordinal);
+            var line = text[..start].Count(c => c == '\n') + 1;
+            var column = start - text.LastIndexOf('\n', start);
+            Assert.Equal((axaml, line, column, line, column + 4),
+                (binding.FilePath, binding.Line, binding.Column, binding.EndLine, binding.EndColumn));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task zero_budget_reports_missing_name_field_after_resuming_class_and_xmlns_preparation()
+    {
+        var root = CreateTempDir("zero-name");
+        var solution = Path.Combine(root, "App.slnx");
+        var axaml = Path.Combine(root, "MainWindow.axaml");
+        const string text = """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="SampleApp.MainWindow">
+                <TextBlock x:Name="GhostName" />
+            </Window>
+            """;
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        await File.WriteAllTextAsync(axaml, text);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TestTrustedRoots.Create(root),
+                FakeSolutionLoader.ImmediateWithAvalonia(includeNameGenerator: false),
+                softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = TimeSpan.Zero });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var all = new List<DiagnosticItemDto>();
+            string? cursor = null;
+            for (var i = 0; i < 30; i++)
+            {
+                var response = await fx.Client.CallToolAsync("xaml_diagnostics",
+                    new Dictionary<string, object?> { ["path"] = axaml, ["limit"] = 1, ["cursor"] = cursor });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(response);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+            }
+            Assert.Null(cursor);
+            var name = Assert.Single(all, item => item.Id == "XAML0004");
+            var start = text.IndexOf("x:Name", StringComparison.Ordinal);
+            var line = text[..start].Count(c => c == '\n') + 1;
+            var column = start - text.LastIndexOf('\n', start);
+            Assert.Equal((axaml, line, column, line, column + "x:Name".Length),
+                (name.FilePath, name.Line, name.Column, name.EndLine, name.EndColumn));
+            Assert.Contains("GhostName", name.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
     public async Task xaml_diagnostics_reports_semantic_problems_not_just_wellformed_xml()
     {
         var root = CreateTempDir("root");
@@ -160,6 +262,35 @@ public class XamlDiagnosticsSeamTests
             Assert.True(body.Truncated);
             Assert.False(string.IsNullOrWhiteSpace(body.NextCursor));
             Assert.DoesNotContain("hard", body.Message, StringComparison.OrdinalIgnoreCase);
+            var all = body.Items.ToList();
+            var cursor = body.NextCursor;
+            var positions = new HashSet<(int Stage, int Unit, int Offset)>();
+            for (var i = 0; i < 30 && cursor is not null; i++)
+            {
+                Assert.True(ScanPageCursor.TryDecode(cursor, out _, out _, out _, out var stage, out var unit,
+                    out var offset, out _, out _, out _));
+                Assert.True(positions.Add((stage, unit, offset)), "XAML diagnostic progress did not advance.");
+                var response = await fx.Client.CallToolAsync("xaml_diagnostics",
+                    new Dictionary<string, object?> { ["path"] = axaml, ["limit"] = 1, ["cursor"] = cursor });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(response);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) Assert.Null(cursor);
+            }
+            Assert.Null(cursor);
+            var text = await File.ReadAllTextAsync(axaml);
+            var expected = new[] { "local:MissingA", "local:MissingB" }.Select(name =>
+            {
+                var start = text.IndexOf(name, StringComparison.Ordinal);
+                Assert.True(start >= 0);
+                var line = text[..start].Count(c => c == '\n') + 1;
+                var column = start - text.LastIndexOf('\n', start);
+                return ("XAML0001", (string?)axaml, (int?)line, (int?)column,
+                    (int?)line, (int?)(column + name.Length));
+            });
+            Assert.Equal(expected, all.Select(item =>
+                (item.Id, item.FilePath, item.Line, item.Column, item.EndLine, item.EndColumn)));
         }
         finally
         {

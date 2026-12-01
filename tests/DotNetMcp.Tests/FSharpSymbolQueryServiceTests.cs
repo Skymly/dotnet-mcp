@@ -285,6 +285,34 @@ public class FSharpSymbolQueryServiceTests
     }
 
     [Fact]
+    public async Task get_project_diagnostics_zero_budget_pages_to_completion()
+    {
+        using var session = Session(BrokenSnapshot());
+        var adapter = Adapter();
+        var (baseline, baselineError) = await adapter.GetProjectDiagnosticsAsync(session, FsProjectId, limit: 100);
+        Assert.Null(baselineError);
+        Assert.NotEmpty(baseline!.Page.Items);
+        var actual = new List<DiagnosticItem>();
+        var cursors = new HashSet<(int Stage, int Unit, int Offset)>();
+        string? cursor = null;
+        for (var i = 0; i < 30; i++)
+        {
+            var (result, error) = await adapter.GetProjectDiagnosticsAsync(session, FsProjectId, limit: 1,
+                cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(error);
+            actual.AddRange(result!.Page.Items);
+            cursor = result.Page.NextCursor;
+            if (!result.Page.Truncated) break;
+            Assert.NotNull(cursor);
+            Assert.True(ScanPageCursor.TryDecode(cursor, out _, out _, out _, out var stage, out var unit,
+                out var offset, out _, out _, out _));
+            Assert.True(cursors.Add((stage, unit, offset)), "The F# diagnostics cursor did not advance.");
+        }
+        Assert.Null(cursor);
+        Assert.Equal(baseline.Page.Items, actual);
+    }
+
+    [Fact]
     public async Task get_project_diagnostics_wrong_epoch_cursor_is_stale()
     {
         using var session = Session(BrokenSnapshot(), epoch: 1);

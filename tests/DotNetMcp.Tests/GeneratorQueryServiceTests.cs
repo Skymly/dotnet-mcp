@@ -10,6 +10,41 @@ namespace DotNetMcp.Tests;
 public class GeneratorQueryServiceTests
 {
     [Fact]
+    public async Task generated_output_and_diagnostic_cursors_cannot_cross_projects()
+    {
+        using var workspace = new AdhocWorkspace();
+        var left = workspace.AddProject("Left", LanguageNames.CSharp);
+        var right = workspace.AddProject("Right", LanguageNames.CSharp);
+        var snapshot = new DriverRunSnapshot(
+            [new GeneratorRunSources(new GeneratorIdentity("Gen", "Gen.Type", "1.0"),
+                [new GeneratedSourceItem("One", "class One {}"), new GeneratedSourceItem("Two", "class Two {}")],
+                [new GeneratorDiagnosticItem("G1", "Warning", "one"), new GeneratorDiagnosticItem("G2", "Warning", "two")])],
+            []);
+        using var session = new FakeSession(workspace.CurrentSolution, epoch: 1, snapshot: snapshot);
+        var service = new GeneratorQueryService();
+        var leftId = left.Id.Id.ToString("D");
+        var rightId = right.Id.Id.ToString("D");
+        var (leftSources, leftError) = await service.ListGeneratedSourcesAsync(session, leftId, "Gen", "Gen.Type", limit: 1);
+        var (rightSources, rightError) = await service.ListGeneratedSourcesAsync(session, rightId, "Gen", "Gen.Type", limit: 1);
+        Assert.Null(leftError);
+        Assert.Null(rightError);
+        Assert.True(leftSources!.Truncated);
+        Assert.True(rightSources!.Truncated);
+        var (_, sourceError) = await service.ListGeneratedSourcesAsync(
+            session, rightId, "Gen", "Gen.Type", limit: 1, cursor: leftSources.NextCursor);
+        Assert.IsType<StaleCursorError>(sourceError);
+        var (leftDiagnostics, leftDiagError) = await service.ListGeneratorDiagnosticsAsync(session, leftId, "Gen", "Gen.Type", limit: 1);
+        var (rightDiagnostics, rightDiagError) = await service.ListGeneratorDiagnosticsAsync(session, rightId, "Gen", "Gen.Type", limit: 1);
+        Assert.Null(leftDiagError);
+        Assert.Null(rightDiagError);
+        Assert.True(leftDiagnostics!.Page.Truncated);
+        Assert.True(rightDiagnostics!.Page.Truncated);
+        var (_, diagnosticError) = await service.ListGeneratorDiagnosticsAsync(
+            session, rightId, "Gen", "Gen.Type", limit: 1, cursor: leftDiagnostics.Page.NextCursor);
+        Assert.IsType<StaleCursorError>(diagnosticError);
+    }
+
+    [Fact]
     public async Task list_generators_caches_by_project_id_and_epoch()
     {
         using var workspace = CreateWorkspace();
@@ -265,6 +300,7 @@ public class GeneratorQueryServiceTests
         using var session = new FakeSession(workspace.CurrentSolution, epoch: 1);
         var cursor = GeneratedSourcesPageCursor.Encode(
             epoch: 99,
+            projectId: projectId,
             assemblyName: "CustomGenerator",
             typeFullName: "CustomGenerator.MarkerGenerator",
             offset: 0,

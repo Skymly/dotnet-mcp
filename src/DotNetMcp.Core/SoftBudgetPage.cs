@@ -2,7 +2,7 @@ namespace DotNetMcp.Core;
 
 /// <summary>
 /// Soft budget paging ceremony (ADR-0003). Cursor payloads stay on
-/// <see cref="MemberPageCursor"/> / <see cref="FindRefsPageCursor"/>.
+/// <see cref="MemberPageCursor"/>, <see cref="FindRefsPageCursor"/>, or <see cref="ScanPageCursor"/>.
 /// </summary>
 public static class SoftBudgetPage
 {
@@ -80,6 +80,7 @@ public static class SoftBudgetPage
     public static (PagedResult<T>? Success, SymbolQueryError? Error) PageGenerated<T>(
         IReadOnlyList<T> items,
         long epoch,
+        string projectId,
         string assemblyName,
         string typeFullName,
         string? cursor,
@@ -89,7 +90,7 @@ public static class SoftBudgetPage
         string completeMessage,
         string pastEndNoun = "the result list")
     {
-        if (!TryReadGenerated(cursor, epoch, assemblyName, typeFullName, tool, out var offset, out var error))
+        if (!TryReadGenerated(cursor, epoch, projectId, assemblyName, typeFullName, tool, out var offset, out var error))
         {
             return (null, error);
         }
@@ -106,7 +107,7 @@ public static class SoftBudgetPage
             slice,
             moreItems: next < items.Count,
             budgetHit: false,
-            () => GeneratedSourcesPageCursor.Encode(epoch, assemblyName, typeFullName, next, tool),
+            () => GeneratedSourcesPageCursor.Encode(epoch, projectId, assemblyName, typeFullName, next, tool),
             tool,
             items.Count == 0 ? emptyMessage : completeMessage), null);
     }
@@ -224,6 +225,7 @@ public static class SoftBudgetPage
     public static bool TryReadGenerated(
         string? cursor,
         long epoch,
+        string projectId,
         string assemblyName,
         string typeFullName,
         string tool,
@@ -240,6 +242,7 @@ public static class SoftBudgetPage
         if (!GeneratedSourcesPageCursor.TryDecode(
                 cursor,
                 out var cursorEpoch,
+                out var cursorProjectId,
                 out var cursorAssembly,
                 out var cursorType,
                 out offset,
@@ -269,6 +272,15 @@ public static class SoftBudgetPage
             return false;
         }
 
+        if (!string.Equals(cursorProjectId, projectId, StringComparison.OrdinalIgnoreCase))
+        {
+            error = new StaleCursorError(
+                "Cursor projectId does not match the requested project.",
+                "Pass the same projectId used when the cursor was issued.");
+            offset = 0;
+            return false;
+        }
+
         if (!string.Equals(cursorAssembly, assemblyName, StringComparison.Ordinal) ||
             !string.Equals(cursorType, typeFullName, StringComparison.Ordinal))
         {
@@ -279,6 +291,41 @@ public static class SoftBudgetPage
             return false;
         }
 
+        return true;
+    }
+
+    public static bool TryReadScan(string? cursor, long epoch, string tool, string queryId,
+        out int stage, out int unitIndex, out int itemOffset, out string? childCursor,
+        out string? state, out SymbolQueryError? error) =>
+        TryReadScan(ScanPageCursor.SharedCodec, cursor, epoch, tool, queryId,
+            out stage, out unitIndex, out itemOffset, out childCursor, out state, out error);
+
+    internal static bool TryReadScan(ScanCursorCodec codec, string? cursor, long epoch, string tool, string queryId,
+        out int stage, out int unitIndex, out int itemOffset, out string? childCursor,
+        out string? state, out SymbolQueryError? error)
+    {
+        stage = unitIndex = itemOffset = 0;
+        childCursor = state = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(cursor)) return true;
+        if (!codec.TryDecode(cursor, out var cursorEpoch, out var cursorTool, out var cursorQuery,
+                out stage, out unitIndex, out itemOffset, out childCursor, out state, out var decodeError))
+        {
+            error = new StaleCursorError(decodeError ?? "Cursor is invalid.",
+                $"Call {tool} again without a cursor; do not retry with the stale cursor.");
+            return false;
+        }
+        if (cursorEpoch != epoch)
+        {
+            error = new StaleCursorError($"Cursor epoch {cursorEpoch} does not match workspace epoch {epoch}.",
+                $"Call {tool} again without a cursor; do not retry with the stale cursor.");
+            return false;
+        }
+        if (!SameQuery(cursorTool, cursorQuery, tool, queryId))
+        {
+            error = MismatchedQuery(tool);
+            return false;
+        }
         return true;
     }
 

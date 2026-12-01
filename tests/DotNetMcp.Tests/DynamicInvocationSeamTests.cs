@@ -1,9 +1,109 @@
+using System.Diagnostics;
+using DotNetMcp.Core;
 using DotNetMcp.Server;
+using ModelContextProtocol.Client;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class DynamicInvocationSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public DynamicInvocationSeamTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public async Task stdio_dynamic_pages_at_five_milliseconds_finish_with_exact_sites()
+    {
+        var root = CreateTempDir("dynamic-stdio");
+        var project = Path.Combine(root, "App.csproj");
+        var path = Path.Combine(root, "Dynamic.cs");
+        const string source = "public class Test { public object Run(dynamic d) { return d.Foo(1, \"x\"); } }";
+        try
+        {
+            await File.WriteAllTextAsync(project, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+                  <ItemGroup><Compile Include="Empty.cs" /><Compile Include="Prior.cs" /><Compile Include="Dynamic.cs" /></ItemGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Empty.cs"), "");
+            await File.WriteAllTextAsync(Path.Combine(root, "Prior.cs"), "public class Prior {}");
+            await File.WriteAllTextAsync(path, source);
+            var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
+            var restore = new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+                ArgumentList = { "restore", project, "--source", feed, "-p:NuGetAudit=false", "--nologo" }
+            };
+            using (var process = Process.Start(restore)!)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
+                Assert.True(process.ExitCode == 0, (await stdout) + (await stderr));
+            }
+            using var timeout = new CancellationTokenSource(WorkspaceReady.MsBuildTimeout);
+            var server = Path.Combine(AppContext.BaseDirectory, "DotNetMcp.Server.dll");
+            await using var client = await McpClient.CreateAsync(new StdioClientTransport(new StdioClientTransportOptions
+            {
+                Name = "dynamic-budget",
+                Command = "dotnet",
+                Arguments = [server, "--roots", root],
+                EnvironmentVariables = new Dictionary<string, string?>
+                {
+                    ["DOTNET_MCP_TRUSTED_ROOTS"] = null,
+                    ["DOTNET_MCP_BUDGET_SINGLE_PROJECT_MS"] = "5"
+                }
+            }), cancellationToken: timeout.Token);
+            var open = await client.CallToolAsync("workspace_open", new Dictionary<string, object?> { ["path"] = project },
+                cancellationToken: timeout.Token);
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+            WorkspaceStatusDto status;
+            do
+            {
+                var poll = await client.CallToolAsync("workspace_status", new Dictionary<string, object?>(),
+                    cancellationToken: timeout.Token);
+                status = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(poll);
+                if (status.Phase is not ("ready" or "failed" or "cancelled")) await Task.Delay(25, timeout.Token);
+            } while (status.Phase is not ("ready" or "failed" or "cancelled"));
+            Assert.True(status.Phase == "ready", $"workspace {status.Phase}: {status.Error} {status.Message}");
+            var listed = await client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>(),
+                cancellationToken: timeout.Token);
+            var id = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(listed).Projects).ProjectId;
+            var items = new List<DynamicInvocationItemDto>();
+            var progress = new HashSet<(int Stage, int Document, int Row)>();
+            string? cursor = null;
+            for (var i = 0; i < 30; i++)
+            {
+                var result = await client.CallToolAsync("project_list_dynamic_invocations",
+                    new Dictionary<string, object?> { ["projectId"] = id, ["limit"] = 1, ["cursor"] = cursor },
+                    cancellationToken: timeout.Token);
+                Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+                var page = InProcessMcpFixture.Deserialize<ProjectListDynamicInvocationsResultDto>(result);
+                items.AddRange(page.Items);
+                _output.WriteLine($"page={i + 1} count={page.Items.Count} truncated={page.Truncated} message={page.Message}");
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+                Assert.True(FindRefsPageCursor.TryDecode(cursor, out _, out _, out var document, out var row,
+                    out var stage, out _, out _, out _));
+                Assert.True(progress.Add((stage, document, row)), "The scanner repeated a semantic cursor.");
+            }
+            Assert.Null(cursor);
+            var start = source.IndexOf("d.Foo(1, \"x\")", StringComparison.Ordinal);
+            Assert.Equal(
+                new[] { ("Invocation", (string?)path, (int?)start, (int?)"d.Foo(1, \"x\")".Length),
+                        ("Member", (string?)path, (int?)start, (int?)"d.Foo".Length) },
+                items.Select(i => (i.Kind, i.FilePath, i.Start, i.Length)));
+            foreach (var item in items) _output.WriteLine($"{item.Kind} {item.FilePath} {item.Start} {item.Length}");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Fact]
     public async Task project_list_dynamic_invocations_lists_dynamic_calls_and_skips_static_ones()
     {

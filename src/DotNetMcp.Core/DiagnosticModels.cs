@@ -18,16 +18,16 @@ public sealed record DiagnosticItem(
 
 /// <summary>
 /// project_diagnostics payload (issue #546): the paged items plus the degraded
-/// signals computed over the FULL workspace state — missing-metadata diagnostics
-/// in the full diagnostic set, unmaterialized project references, unresolved
-/// analyzer/generator paths — the flag must not depend on which page slice was
-/// returned.
+/// signals computed over each scanned project's full diagnostic set, including
+/// unmaterialized project references and unresolved analyzer/generator paths.
+/// Batch pages aggregate those signals for the projects scanned so far.
 /// </summary>
 public sealed record ProjectDiagnosticsResult(
     PagedResult<DiagnosticItem> Page,
     int MissingMetadataDiagnosticCount,
     IReadOnlyList<string>? UnmaterializedProjectReferences = null,
-    IReadOnlyList<string>? UnresolvedAnalyzerReferences = null)
+    IReadOnlyList<string>? UnresolvedAnalyzerReferences = null,
+    bool CompilationPending = false)
 {
     /// <summary>
     /// Directly declared project references whose targets produced no usable
