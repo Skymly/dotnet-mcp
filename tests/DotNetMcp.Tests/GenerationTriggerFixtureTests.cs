@@ -10,7 +10,7 @@ namespace DotNetMcp.Tests;
 public class GenerationTriggerFixtureTests
 {
     private static string ProjectPath => Path.Combine(
-        MsBuildWorkspaceIntegrationTests.FixturesRoot, "GenerationTriggers", "GenerationTriggers.csproj");
+        MsBuildWorkspaceIntegrationTests.IsolatedFixtureRoot("GenerationTriggers"), "GenerationTriggers.csproj");
 
     [Fact]
     public async Task toolkit_observable_property_field_and_partial_triggers()

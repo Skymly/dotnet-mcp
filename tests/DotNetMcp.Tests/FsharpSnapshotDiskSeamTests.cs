@@ -10,7 +10,7 @@ public class FsharpSnapshotDiskSeamTests
     [Fact]
     public void capture_fsharp_reads_widget_from_fsproj_directory()
     {
-        var fsproj = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "fixtures", "MixedCsharpVb", "FsLib", "FsLib.fsproj"));
+        var fsproj = MsBuildWorkspaceIntegrationTests.FsProject;
         Assert.True(File.Exists(fsproj), fsproj);
         var widget = Path.Combine(Path.GetDirectoryName(fsproj)!, "Widget.fs");
         Assert.True(File.Exists(widget), widget);
@@ -41,7 +41,7 @@ public class FsharpSnapshotDiskSeamTests
     [Fact]
     public void session_without_captured_snapshot_has_empty_fsharp_projects()
     {
-        var fsproj = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "fixtures", "MixedCsharpVb", "FsLib", "FsLib.fsproj"));
+        var fsproj = MsBuildWorkspaceIntegrationTests.FsProject;
         Assert.True(File.Exists(fsproj), fsproj);
 
         var workspace = new AdhocWorkspace();

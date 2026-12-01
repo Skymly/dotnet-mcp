@@ -8,18 +8,46 @@ namespace DotNetMcp.Tests;
 
 public class MsBuildWorkspaceIntegrationTests
 {
-    public static string FixturesRoot { get; } = Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, "fixtures"));
+    private static readonly Lazy<string> AllFixtures = new(() => CreateFixtureSnapshot(null));
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<string>> IsolatedFixtures = new();
 
-    public static string SampleSlnx => Path.Combine(FixturesRoot, "SampleFilter", "Sample.slnx");
-    public static string SampleSlnf => Path.Combine(FixturesRoot, "SampleFilter", "Sample.slnf");
-    public static string MultiTfmProject => Path.Combine(FixturesRoot, "MultiTfm", "MultiTfm.csproj");
-    public static string VbProject => Path.Combine(FixturesRoot, "MixedCsharpVb", "VbLib", "VbLib.vbproj");
-    public static string MixedSlnx => Path.Combine(FixturesRoot, "MixedCsharpVb", "Mixed.slnx");
-    public static string FsProject => Path.Combine(FixturesRoot, "MixedCsharpVb", "FsLib", "FsLib.fsproj");
-    public static string MixedWithFsSlnx => Path.Combine(FixturesRoot, "MixedCsharpVb", "MixedWithFs.slnx");
-    public static string AvaloniaProject => Path.Combine(FixturesRoot, "AvaloniaApp", "AvaloniaApp.csproj");
-    public static string AvaloniaMainWindow => Path.Combine(FixturesRoot, "AvaloniaApp", "MainWindow.axaml");
+    public static string FixturesRoot => AllFixtures.Value;
+    public static string IsolatedFixtureRoot(string name) =>
+        IsolatedFixtures.GetOrAdd(name, key => new Lazy<string>(() => CreateFixtureSnapshot(key))).Value;
+
+    public static string SampleSlnx => Path.Combine(IsolatedFixtureRoot("SampleFilter"), "Sample.slnx");
+    public static string SampleSlnf => Path.Combine(IsolatedFixtureRoot("SampleFilter"), "Sample.slnf");
+    public static string MultiTfmProject => Path.Combine(IsolatedFixtureRoot("MultiTfm"), "MultiTfm.csproj");
+    public static string VbProject => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "VbLib", "VbLib.vbproj");
+    public static string MixedSlnx => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "Mixed.slnx");
+    public static string FsProject => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "FsLib", "FsLib.fsproj");
+    public static string MixedWithFsSlnx => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "MixedWithFs.slnx");
+    public static string AvaloniaProject => Path.Combine(IsolatedFixtureRoot("AvaloniaApp"), "AvaloniaApp.csproj");
+    public static string AvaloniaMainWindow => Path.Combine(IsolatedFixtureRoot("AvaloniaApp"), "MainWindow.axaml");
+
+    private static string CreateFixtureSnapshot(string? name)
+    {
+        var sourceRoot = Path.Combine(AppContext.BaseDirectory, "fixtures");
+        var destination = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fixture-" + Guid.NewGuid().ToString("N"));
+        CopyFixtureDirectory(name is null ? sourceRoot : Path.Combine(sourceRoot, name), destination);
+        if (name is not null)
+        {
+            foreach (var file in new[] { ".editorconfig", "Directory.Build.props", "Directory.Packages.props" })
+            {
+                var source = Path.Combine(sourceRoot, file);
+                var target = Path.Combine(destination, file);
+                if (File.Exists(source) && !File.Exists(target))
+                {
+                    File.Copy(source, target);
+                }
+            }
+        }
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try { Directory.Delete(destination, recursive: true); } catch { }
+        };
+        return destination;
+    }
 
 
     [Fact]

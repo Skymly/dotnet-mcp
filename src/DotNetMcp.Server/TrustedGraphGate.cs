@@ -114,6 +114,14 @@ public static class TrustedGraphGate
                 yield return document;
             }
         }
+
+        foreach (var document in project.AnalyzerConfigDocuments)
+        {
+            if (!string.IsNullOrWhiteSpace(document.FilePath) && PathExists(document.FilePath))
+            {
+                yield return document;
+            }
+        }
     }
 
     private static bool PathExists(string path)
