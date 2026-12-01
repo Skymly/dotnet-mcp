@@ -165,7 +165,7 @@ public class FixtureShapeSeamTests
         }
     }
 
-    private sealed class PacedLoader : ISolutionLoader
+    internal sealed class PacedLoader : ISolutionLoader
     {
         public TaskCompletionSource ReportedZero { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
