@@ -128,7 +128,8 @@ public sealed class DynamicInvocationQueryService
                             tree,
                             invoke.Syntax.Span,
                             projectIdString,
-                            StaticType(invoke.Operation),
+                            StaticType(invoke.Operation is IDynamicMemberReferenceOperation target
+                                ? target.Instance : invoke.Operation),
                             invoke.Arguments.Select(a => StaticType(a is IArgumentOperation arg ? arg.Value : a)).ToArray()));
                         break;
                     case IDynamicMemberReferenceOperation member:

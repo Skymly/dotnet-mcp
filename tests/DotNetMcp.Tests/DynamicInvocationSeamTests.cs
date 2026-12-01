@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis.Text;
 using ModelContextProtocol.Client;
 using Xunit.Abstractions;
 
@@ -11,6 +12,59 @@ public class DynamicInvocationSeamTests
     private readonly ITestOutputHelper _output;
 
     public DynamicInvocationSeamTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public async Task dynamic_argument_keeps_static_receiver_and_excludes_static_call()
+    {
+        var root = CreateTempDir("typed-dynamic");
+        var solutionPath = Path.Combine(root, "App.slnx");
+        const string source = """
+            namespace DynLib;
+            public class Receiver { public object Accept(object v, int n) => v; }
+            public static class Host {
+                public static object Run(Receiver receiver, dynamic value) {
+                    receiver.Accept(1, 5);
+                    return receiver.Accept(value, 5);
+                }
+            }
+            """;
+        await File.WriteAllTextAsync(solutionPath, "<Solution></Solution>");
+        try
+        {
+            var loader = new FakeSolutionLoader(TimeSpan.Zero, () =>
+            {
+                var loaded = FakeSolutionLoader.CreateDynamicLoaded(Path.Combine(root, "DynLib.csproj"));
+                var doc = loaded.Solution.Projects.Single().Documents.Single();
+                Assert.True(loaded.Workspace.TryApplyChanges(loaded.Solution.WithDocumentText(doc.Id, SourceText.From(source))));
+                return new LoadedSolution(loaded.Workspace, loaded.Workspace.CurrentSolution, warnings: []);
+            });
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), loader);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solutionPath);
+            var list = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            var id = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects).ProjectId;
+            var response = await fx.Client.CallToolAsync("project_list_dynamic_invocations",
+                new Dictionary<string, object?> { ["projectId"] = id });
+            Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+            var items = InProcessMcpFixture.Deserialize<ProjectListDynamicInvocationsResultDto>(response).Items;
+            var start = source.IndexOf("receiver.Accept(value, 5)", StringComparison.Ordinal);
+            var invocation = Assert.Single(items, i => i.Kind == "Invocation" && i.Start == start);
+            _output.WriteLine($"Invocation start={invocation.Start} length={invocation.Length} receiver={invocation.ReceiverStaticType}");
+            Assert.Equal("receiver.Accept(value, 5)".Length, invocation.Length);
+            Assert.Equal("Receiver", invocation.ReceiverStaticType);
+            Assert.Equal(new string?[] { null, "int" }, invocation.ArgumentStaticTypes);
+            var member = Assert.Single(items, i => i.Kind == "Member" && i.Start == start);
+            _output.WriteLine($"Member start={member.Start} length={member.Length} receiver={member.ReceiverStaticType}");
+            Assert.Equal("receiver.Accept".Length, member.Length);
+            Assert.Equal("Receiver", member.ReceiverStaticType);
+            var staticStart = source.IndexOf("receiver.Accept(1, 5)", StringComparison.Ordinal);
+            _output.WriteLine($"Static call start={staticStart} length={"receiver.Accept(1, 5)".Length}");
+            Assert.DoesNotContain(items, i => i.Start == staticStart);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
 
     [Fact]
     public async Task stdio_dynamic_pages_at_five_milliseconds_finish_with_exact_sites()
