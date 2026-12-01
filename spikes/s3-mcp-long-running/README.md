@@ -4,7 +4,7 @@ Issue [#4](https://github.com/Skymly/dotnet-mcp/issues/4)。验证 ADR-0003：�
 
 ## 依赖
 
-- .NET SDK 8+
+- 根 `global.json` 要求 .NET SDK 10.0.100，允许 `latestFeature` 的 10.0.x；在本目录用 `dotnet --version` 检查（本次 Windows：10.0.303）。S3 的目标是 `net8.0`，启动时需要 .NET 8 运行时。这与选择哪个 SDK 构建是两回事。
 - NuGet：`ModelContextProtocol` **2.1.0**、`ModelContextProtocol.Extensions.Tasks` **2.1.0**
 
 ## 如何跑
@@ -22,8 +22,12 @@ dotnet run --project src/S3.Harness -- all
 $dll = "src/S3.Server/bin/Debug/net8.0/S3.Server.dll"
 dotnet build src/S3.Server
 dotnet run --project src/S3.Harness -- stdio list $dll
-dotnet run --project src/S3.Harness -- stdio timeout-60 $dll      # ~60s；输出见 data/
-dotnet run --project src/S3.Harness -- stdio progress-60 $dll     # ~60s
+dotnet build src/S3.Harness
+$probe = "src/S3.Harness/bin/Debug/net8.0/S3.Harness.dll"
+dotnet $probe stdio timeout-60 $dll > timeout-new.json            # 调用方显式设置 60s
+dotnet $probe stdio progress-60 $dll > progress-new.json          # 相同期限，接收进度
+dotnet $probe stdio no-caller-deadline $dll > no-deadline-new.json # 不传调用方取消令牌
+Get-Content no-deadline-new.json -Raw | ConvertFrom-Json
 dotnet run --project src/S3.Harness -- stdio manual $dll
 dotnet run --project src/S3.Harness -- stdio tasks $dll
 ```
@@ -33,11 +37,17 @@ dotnet run --project src/S3.Harness -- stdio tasks $dll
 配置样例：[`clients/claude-code.mcp.json`](clients/claude-code.mcp.json)。
 
 ```powershell
-# 默认超时（通常 60s）下调用 sleep_long(90) 预期失败；手工模式应成功
-$env:MCP_TIMEOUT = "120000"   # ms；验证可延长时
+# 在已登录的客户端，从 spike 目录启动上面已构建的服务。
+# 不设置 MCP_TIMEOUT（启动/连接阶段），也不覆盖工具调用期限。记录 CLI 版本。
+claude --version
+$probePrompt = "Call sleep_long once with seconds=90. Report its result or the exact tool error. Then call dump_observations and report the sleep_long enter and completed or cancelled timestamps; do not retry."
+$clock = [Diagnostics.Stopwatch]::StartNew()
 claude -p --strict-mcp-config --mcp-config clients/claude-code.mcp.json `
-  "Call the MCP tool slow_open with seconds=5, then poll slow_status until phase is ready. Do not call sleep_long."
+  $probePrompt
+$clock.Elapsed   # 整个客户端进程；工具耗时以服务的 enter 和终态时间为准
 ```
+
+先区分未登录、服务初始化失败、工具未获批准和 `tools/call` 开始后的错误。没有 `enter` 就没有测到长工具调用；只有 `enter` 没有终态时报告为未观察到结束。第二次仅在客户端版本支持独立工具调用期限时，显式设为 120 秒，用同一条命令重跑，记录具体设置。不把 `MCP_TIMEOUT` 当成此对照。`slow_open(5)` 加状态轮询是手工加载实验，不是 `sleep_long(90)` 的超时实验。
 
 ## 布局
 
