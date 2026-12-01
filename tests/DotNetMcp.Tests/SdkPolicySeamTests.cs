@@ -7,6 +7,17 @@ namespace DotNetMcp.Tests;
 public class SdkPolicySeamTests
 {
     [Fact]
+    public void sdk_candidate_must_be_absolute()
+    {
+        using var dotnet = new FakeDotNetRoot().Sdk("10.0.201");
+        var relative = Path.GetRelativePath(Environment.CurrentDirectory, dotnet.Root);
+        Assert.False(Path.IsPathFullyQualified(relative));
+        Assert.Null(MsBuildBootstrap.TryFindNewestSdkDirectory([relative, "", null], 10));
+        Assert.Equal(Path.Combine(dotnet.Root, "sdk", "10.0.201"),
+            MsBuildBootstrap.TryFindNewestSdkDirectory([relative, "", dotnet.Root], 10));
+    }
+
+    [Fact]
     public void global_json_pins_net10_feature_band_with_roll_forward()
     {
         var root = FindRepoRoot();

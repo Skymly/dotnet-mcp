@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -55,14 +56,27 @@ public static class MsBuildBootstrap
     /// <summary>
     /// Newest SDK version directory (<c>.../dotnet/sdk/x.y.z</c>) that this process can load MSBuild from, or null.
     /// </summary>
-    internal static string? TryFindNewestSdkDirectory() =>
-        TryFindNewestSdkDirectory(
-        [
+    internal static string? TryFindNewestSdkDirectory()
+    {
+        var roots = new List<string?>
+        {
             Environment.GetEnvironmentVariable("DOTNET_ROOT"),
             Environment.GetEnvironmentVariable("DOTNET_ROOT_X64"),
-            @"C:\Program Files\dotnet",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet"),
-        ]);
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrWhiteSpace(programFiles) && Path.IsPathFullyQualified(programFiles))
+            {
+                roots.Add(Path.Combine(programFiles, "dotnet"));
+            }
+        }
+        else
+        {
+            roots.Add(ToolchainRoots.FindInstallRoot(RuntimeEnvironment.GetRuntimeDirectory()));
+        }
+        return TryFindNewestSdkDirectory(roots);
+    }
 
     internal static string? TryFindNewestSdkDirectory(IEnumerable<string?> roots) =>
         TryFindNewestSdkDirectory(roots, Environment.Version.Major);
@@ -77,7 +91,8 @@ public static class MsBuildBootstrap
     /// </summary>
     internal static string? TryFindNewestSdkDirectory(IEnumerable<string?> roots, int runtimeMajorVersion)
     {
-        foreach (var root in roots.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var root in roots.Where(r => !string.IsNullOrWhiteSpace(r) && Path.IsPathFullyQualified(r))
+                     .Distinct(PathPolicy.Comparer))
         {
             var sdkRoot = Path.Combine(root!, "sdk");
             if (!Directory.Exists(sdkRoot))
