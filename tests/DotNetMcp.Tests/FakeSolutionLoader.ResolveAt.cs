@@ -328,6 +328,11 @@ public sealed partial class FakeSolutionLoader
                     public Address Home { get; set; } = new();
                     public string Name { get; set; } = "";
                 }
+
+                public class Unrelated
+                {
+                    public string UnrelatedTitle { get; set; } = "";
+                }
             }
 
             namespace SampleControls
