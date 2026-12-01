@@ -265,7 +265,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         var snap = captureFSharp
             ? WorkspaceSession.CaptureFSharpSnapshot(candidate, baseEpoch + 1, _trustedRoots, ct)
-            : new FSharpWorkspaceSnapshot(baseEpoch + 1, previous?.Projects ?? []);
+            : new FSharpWorkspaceSnapshot(baseEpoch + 1, previous?.Projects ?? [], previous?.ProjectOutputs);
         var fsharpChanges = ChangedFSharpPaths(previous, snap, ct);
         if (!force && ReferenceEquals(candidate, loaded.Solution) && fsharpChanges.Count == 0)
         {

@@ -146,6 +146,75 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         cancellationToken.ThrowIfCancellationRequested();
         var projects = new List<FSharpProjectSnapshot>();
         var dependencyGraph = solution.GetProjectDependencyGraph();
+        var outputs = new List<FSharpProjectOutput>();
+        if (!solution.Projects.Any(IsFSharpProject))
+        {
+            return new FSharpWorkspaceSnapshot(epoch, projects);
+        }
+        var referencesByName = solution.Projects.Where(IsFSharpProject)
+            .SelectMany(project => project.MetadataReferences.OfType<PortableExecutableReference>())
+            .Select(reference => reference.FilePath)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => path!)
+            .Distinct(PathPolicy.Comparer)
+            .ToLookup(Path.GetFileName, PathPolicy.Comparer);
+        var projectDirectories = solution.Projects
+            .Where(project => !string.IsNullOrWhiteSpace(project.FilePath))
+            .Select(project => (project.Id, Directory: CanonicalOutputPath(Path.GetDirectoryName(project.FilePath!))))
+            .Where(project => project.Directory is not null)
+            .ToArray();
+        foreach (var project in solution.Projects)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var paths = new HashSet<string>(PathPolicy.Comparer);
+            var output = CanonicalOutputPath(project.OutputFilePath);
+            var outputRef = CanonicalOutputPath(project.OutputRefFilePath);
+            if (output is not null)
+            {
+                paths.Add(output);
+                paths.Add(Path.GetFullPath(project.OutputFilePath!));
+            }
+            if (outputRef is not null)
+            {
+                paths.Add(outputRef);
+                paths.Add(Path.GetFullPath(project.OutputRefFilePath!));
+            }
+
+            var directory = CanonicalOutputPath(Path.GetDirectoryName(project.FilePath ?? string.Empty));
+            if (directory is not null)
+            {
+                var bin = CanonicalOutputPath(Path.Combine(directory, "bin"));
+                var obj = CanonicalOutputPath(Path.Combine(directory, "obj"));
+                var assemblyFiles = new[]
+                {
+                    (project.AssemblyName ?? project.Name) + ".dll",
+                    Path.GetFileName(project.OutputFilePath),
+                    Path.GetFileName(project.OutputRefFilePath)
+                }.Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(PathPolicy.Comparer);
+                foreach (var assemblyFile in assemblyFiles)
+                {
+                    foreach (var reference in referencesByName[assemblyFile!])
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var path = CanonicalOutputPath(reference);
+                        if (path is null ||
+                            !((bin is not null && PathPolicy.IsUnderRoot(path, bin)) ||
+                              (obj is not null && PathPolicy.IsUnderRoot(path, obj))) ||
+                            projectDirectories.Any(other =>
+                                other.Id != project.Id &&
+                                !PathPolicy.Comparer.Equals(other.Directory, directory) &&
+                                PathPolicy.IsUnderRoot(other.Directory!, directory) &&
+                                PathPolicy.IsUnderRoot(path, other.Directory!)))
+                        {
+                            continue;
+                        }
+                        paths.Add(path);
+                        paths.Add(Path.GetFullPath(reference));
+                    }
+                }
+            }
+            outputs.Add(new FSharpProjectOutput(project.Id.Id.ToString("D"), paths.ToArray()));
+        }
         foreach (var project in solution.Projects)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -188,7 +257,23 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
                 projectReferences));
         }
 
-        return new FSharpWorkspaceSnapshot(epoch, projects);
+        return new FSharpWorkspaceSnapshot(epoch, projects, outputs);
+    }
+
+    private static string? CanonicalOutputPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+        try
+        {
+            return PathPolicy.Normalize(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     private readonly record struct CompilerReferenceSet(IReadOnlyList<string> Paths, IReadOnlyList<string> MissingOutputs);

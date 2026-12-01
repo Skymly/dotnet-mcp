@@ -2,6 +2,7 @@ using System.Diagnostics;
 using DotNetMcp.Core;
 using FSharp.Compiler.CodeAnalysis;
 using FSharp.Compiler.Symbols;
+using FSharp.Compiler.Syntax;
 using Microsoft.FSharp.Core;
 using FcsRange = global::FSharp.Compiler.Text.Range;
 
@@ -19,7 +20,7 @@ public sealed partial class FSharpSymbolQueryService
         CancellationToken cancellationToken = default)
     {
         using var epochHold = EnterRequest(session.FSharpSnapshot.Epoch);
-        var (item, project, check, error) = await TryResolveWithCheckAsync(session, handle, cancellationToken)
+        var (item, project, _, error) = await TryResolveWithCheckAsync(session, handle, cancellationToken)
             .ConfigureAwait(false);
         if (error is not null)
         {
@@ -32,7 +33,6 @@ public sealed partial class FSharpSymbolQueryService
         var budget = softBudget ?? (entireSolution
             ? _softBudgets.FindRefsEntireSolution
             : _softBudgets.FindRefsScoped);
-        var target = DefiningUse(check, item!)?.Symbol;
 
         return await ScanProjectsAsync<ReferenceLocationItem>(
             session,
@@ -44,35 +44,37 @@ public sealed partial class FSharpSymbolQueryService
             budget,
             "symbol_find_references",
             entireSolution ? "refs-entire" : "refs-closure",
-            (scannedCheck, _, scanned) => ReferenceHits(
-                scannedCheck, scanned, item!, target, session.FSharpSnapshot.Epoch),
+            (scannedCheck, catalog, scanned) => ReferenceHits(
+                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot),
             "No references were found.",
             cancellationToken).ConfigureAwait(false);
     }
 
     private List<ReferenceLocationItem> ReferenceHits(
         FSharpCheckProjectResults check,
+        IReadOnlyList<FSharpCatalogItem> items,
         FSharpProjectSnapshot scanned,
         FSharpCatalogItem item,
-        FSharpSymbol? target,
-        long epoch)
+        FSharpWorkspaceSnapshot snapshot)
     {
+        var local = FlattenCatalog(items).ToList();
         var hits = new List<ReferenceLocationItem>();
         foreach (var use in check.GetAllUsesOfAllSymbols(null))
         {
-            if (!SameSymbolUse(use.Symbol, item, target))
+            if (!SameSymbolUse(use.Symbol, item, scanned, local, snapshot))
             {
                 continue;
             }
 
             hits.Add(ToReference(
-                epoch,
+                snapshot.Epoch,
                 scanned.ProjectId,
                 use.FileName,
                 use.Range,
                 use.IsFromDefinition
                     ? ReferenceLocationKind.Definition
-                    : ReferenceLocationKind.Reference));
+                    : ReferenceLocationKind.Reference,
+                use.Symbol));
         }
 
         return hits;
@@ -92,28 +94,37 @@ public sealed partial class FSharpSymbolQueryService
             return (null, error);
         }
 
-        if (!item!.IsContainer)
+        if (!item!.IsContainer && item.Symbol is not FSharpMemberOrFunctionOrValue)
         {
             return (null, new SymbolNotFoundError(
-                "Handle does not refer to a named type; implementations require a type SymbolHandle.",
-                "Call symbol_resolve for a type name/FQN, then call symbol_find_implementations with that handle."));
+                "Handle does not refer to a named type or member that can have implementations.",
+                "Call symbol_resolve for a type or member, then call symbol_find_implementations with that handle."));
         }
 
         var catalog = new List<FSharpCatalogItem>();
         foreach (var scanned in ScanScope(session.FSharpSnapshot, project!, entireSolution: false))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            catalog.AddRange(await CatalogAsync(
-                    session.FSharpSnapshot, scanned, session.FSharpSnapshot.Epoch, cancellationToken)
-                .ConfigureAwait(false));
+            var (items, _, _) = await CheckProjectAsync(
+                session.FSharpSnapshot, scanned, session.FSharpSnapshot.Epoch, cancellationToken)
+                .ConfigureAwait(false);
+            catalog.AddRange(items);
         }
 
-        var impls = catalog
-            .Where(candidate => candidate.IsContainer && candidate.SignatureQualifiedName != item.SignatureQualifiedName)
-            .Where(candidate =>
-                item.IsInterface
-                    ? (candidate.InterfaceNames ?? []).Contains(item.SignatureQualifiedName, StringComparer.Ordinal)
-                    : InheritsFrom(candidate, item.SignatureQualifiedName, catalog))
+        var flattened = FlattenCatalog(catalog).ToList();
+        var localCatalogs = flattened
+            .GroupBy(candidate => candidate.ProjectId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => (IReadOnlyList<FSharpCatalogItem>)group.ToList(),
+                StringComparer.OrdinalIgnoreCase);
+        var candidates = item.IsContainer
+            ? catalog.Where(candidate => candidate.IsContainer &&
+                IsImplementationOf(candidate, item, localCatalogs, session.FSharpSnapshot))
+            : flattened.Where(candidate =>
+                IsImplementationOfSlot(candidate, item, catalog, localCatalogs, session.FSharpSnapshot));
+        var impls = candidates
+            .DistinctBy(candidate => (candidate.ProjectId, candidate.SignatureQualifiedName))
+            .OrderBy(candidate => candidate.ProjectId, StringComparer.Ordinal)
+            .ThenBy(candidate => candidate.SignatureQualifiedName, StringComparer.Ordinal)
             .Select(candidate =>
             {
                 var success = ToSuccess(candidate);
@@ -129,6 +140,104 @@ public sealed partial class FSharpSymbolQueryService
         }
 
         return (page, pageError);
+    }
+
+    private static bool IsImplementationOfSlot(
+        FSharpCatalogItem candidate,
+        FSharpCatalogItem target,
+        IReadOnlyList<FSharpCatalogItem> catalog,
+        IReadOnlyDictionary<string, IReadOnlyList<FSharpCatalogItem>> localCatalogs,
+        FSharpWorkspaceSnapshot snapshot)
+    {
+        if (candidate.Symbol is not FSharpMemberOrFunctionOrValue implementation ||
+            !implementation.IsOverrideOrExplicitInterfaceImplementation ||
+            target.Symbol is not FSharpMemberOrFunctionOrValue selected ||
+            selected.DeclaringEntity is not { } declaringEntity ||
+            SameSymbol(implementation, target))
+        {
+            return false;
+        }
+
+        var owner = catalog.FirstOrDefault(item =>
+            item.IsContainer &&
+            string.Equals(item.ProjectId, target.ProjectId, StringComparison.OrdinalIgnoreCase) &&
+            SameSymbol(declaringEntity.Value, item));
+        var scanned = snapshot.FindProject(candidate.ProjectId);
+        if (owner is null || scanned is null || !localCatalogs.TryGetValue(scanned.ProjectId, out var local))
+        {
+            return false;
+        }
+
+        var selectedArguments = FormatParameterSignature(selected);
+        return implementation.ImplementedAbstractSignatures.Any(slot =>
+            string.Equals(slot.Name, selected.DisplayName, StringComparison.Ordinal) &&
+            slot.DeclaringType.HasTypeDefinition &&
+            SameSymbolUse(slot.DeclaringType.TypeDefinition, owner, scanned, local, snapshot) &&
+            slot.MethodGenericParameters.Count == selected.GenericParameters.Count &&
+            string.Equals(FormatAbstractArguments(slot), selectedArguments, StringComparison.Ordinal));
+    }
+
+    private static string FormatAbstractArguments(FSharpAbstractSignature slot)
+    {
+        var builder = new System.Text.StringBuilder();
+        foreach (var group in slot.AbstractArguments)
+        {
+            var arguments = group.Select(argument => FormatFSharpType(argument.Type)).ToList();
+            if (arguments is ["Microsoft.FSharp.Core.Unit"])
+            {
+                arguments.Clear();
+            }
+            builder.Append('(').Append(string.Join(",", arguments)).Append(')');
+        }
+        return builder.ToString();
+    }
+
+    private static bool IsImplementationOf(
+        FSharpCatalogItem candidate,
+        FSharpCatalogItem target,
+        IReadOnlyDictionary<string, IReadOnlyList<FSharpCatalogItem>> localCatalogs,
+        FSharpWorkspaceSnapshot snapshot)
+    {
+        if (candidate.Symbol is not FSharpEntity entity || target.Symbol is not FSharpEntity ||
+            SameSymbol(entity, target))
+        {
+            return false;
+        }
+
+        var scanned = snapshot.FindProject(candidate.ProjectId);
+        if (scanned is null || !localCatalogs.TryGetValue(scanned.ProjectId, out var local))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (target.IsInterface)
+            {
+                return entity.AllInterfaces.Any(type =>
+                    type.HasTypeDefinition &&
+                    SameSymbolUse(type.TypeDefinition, target, scanned, local, snapshot));
+            }
+
+            var current = entity.BaseType;
+            for (var depth = 0; current is not null && depth < 64; depth++)
+            {
+                if (!current.Value.HasTypeDefinition)
+                {
+                    break;
+                }
+                var definition = current.Value.TypeDefinition;
+                if (SameSymbolUse(definition, target, scanned, local, snapshot))
+                {
+                    return true;
+                }
+                current = definition.BaseType;
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return false;
     }
 
     public async Task<(PagedResult<HierarchyItem>? Success, SymbolQueryError? Error)> GetTypeHierarchyAsync(
@@ -226,7 +335,7 @@ public sealed partial class FSharpSymbolQueryService
         CancellationToken cancellationToken = default)
     {
         using var epochHold = EnterRequest(session.FSharpSnapshot.Epoch);
-        var (item, project, check, error) = await TryResolveWithCheckAsync(session, handle, cancellationToken)
+        var (item, project, _, error) = await TryResolveWithCheckAsync(session, handle, cancellationToken)
             .ConfigureAwait(false);
         if (error is not null)
         {
@@ -246,7 +355,6 @@ public sealed partial class FSharpSymbolQueryService
         var budget = softBudget ?? (entireSolution
             ? _softBudgets.FindRefsEntireSolution
             : _softBudgets.FindRefsScoped);
-        var target = DefiningUse(check, item)?.Symbol;
 
         return await ScanProjectsAsync<CallerLocationItem>(
             session,
@@ -259,7 +367,7 @@ public sealed partial class FSharpSymbolQueryService
             "symbol_find_callers",
             entireSolution ? "callers-entire" : "callers-closure",
             (scannedCheck, catalog, scanned) => CallerHits(
-                scannedCheck, catalog, scanned, item!, target, session.FSharpSnapshot.Epoch),
+                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot),
             "No callers were found.",
             cancellationToken).ConfigureAwait(false);
     }
@@ -269,8 +377,7 @@ public sealed partial class FSharpSymbolQueryService
         IReadOnlyList<FSharpCatalogItem> items,
         FSharpProjectSnapshot scanned,
         FSharpCatalogItem item,
-        FSharpSymbol? target,
-        long epoch)
+        FSharpWorkspaceSnapshot snapshot)
     {
         var catalog = FlattenCatalog(items).ToList();
         var uses = check.GetAllUsesOfAllSymbols(null).ToList();
@@ -284,7 +391,7 @@ public sealed partial class FSharpSymbolQueryService
         var hits = new List<CallerLocationItem>();
         foreach (var use in uses)
         {
-            if (use.IsFromDefinition || !SameSymbolUse(use.Symbol, item, target))
+            if (use.IsFromDefinition || !SameSymbolUse(use.Symbol, item, scanned, catalog, snapshot))
             {
                 continue;
             }
@@ -297,7 +404,7 @@ public sealed partial class FSharpSymbolQueryService
             }
 
             var success = ToSuccess(callerItem);
-            var loc = ToLocation(epoch, use.FileName, use.Range);
+            var loc = ToLocation(snapshot.Epoch, use.FileName, use.Range, use.Symbol);
             hits.Add(new CallerLocationItem(
                 loc.DeclarationAvailability,
                 loc.Origin,
@@ -359,7 +466,45 @@ public sealed partial class FSharpSymbolQueryService
 
     private static bool SameSymbol(FSharpSymbol symbol, FSharpCatalogItem item)
     {
-        if (symbol is FSharpMemberOrFunctionOrValue member)
+        if (item.Symbol is null)
+        {
+            return false;
+        }
+
+        var normalized = NormalizeAccessor(symbol);
+        var definition = NormalizeAccessor(item.Symbol);
+        if (definition is FSharpMemberOrFunctionOrValue { IsConstructor: true })
+        {
+            if (normalized is not FSharpMemberOrFunctionOrValue { IsConstructor: true } constructor ||
+                constructor.DeclaringEntity is not { } owner)
+            {
+                return false;
+            }
+            var constructorName = MemberFullName(owner.Value, constructor);
+            if (!string.Equals(constructorName, item.SignatureQualifiedName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        if (normalized.IsEffectivelySameAs(definition))
+        {
+            return true;
+        }
+
+        var assembly = normalized.Assembly;
+        var definingAssembly = definition.Assembly;
+        if (string.IsNullOrWhiteSpace(assembly.QualifiedName) ||
+            !string.Equals(assembly.QualifiedName, definingAssembly.QualifiedName, StringComparison.Ordinal) ||
+            (assembly.FileName is not null && definingAssembly.FileName is not null &&
+             !SameIdentityPath(assembly.FileName.Value, definingAssembly.FileName.Value)) ||
+            normalized.DeclarationLocation is not { } declaration ||
+            definition.DeclarationLocation is not { } definitionLocation ||
+            !SameIdentityPath(declaration.Value.FileName, definitionLocation.Value.FileName))
+        {
+            return false;
+        }
+
+        if (normalized is FSharpMemberOrFunctionOrValue member)
         {
             if (member.DeclaringEntity is not { } declaringEntity)
             {
@@ -382,15 +527,20 @@ public sealed partial class FSharpSymbolQueryService
                 StringComparison.Ordinal);
         }
 
-        var name = symbol is FSharpEntity entity ? EntityFullName(entity) : symbol.FullName;
+        var name = normalized is FSharpEntity entity ? EntityFullName(entity) : normalized.FullName;
         if (!string.IsNullOrWhiteSpace(name))
         {
             return string.Equals(name, item.SignatureQualifiedName, StringComparison.Ordinal);
         }
 
-        return string.Equals(symbol.DisplayName, item.DisplayName, StringComparison.Ordinal)
-            && SameDeclarationFile(symbol, item);
+        return string.Equals(normalized.DisplayName, item.DisplayName, StringComparison.Ordinal)
+            && SameDeclarationFile(normalized, item);
     }
+
+    private static FSharpSymbol NormalizeAccessor(FSharpSymbol symbol) =>
+        symbol is FSharpMemberOrFunctionOrValue member && member.DeclaringEntity is { } declaringEntity
+            ? ResolveAccessor(member, declaringEntity.Value) ?? member
+            : symbol;
 
     private static bool SameDeclarationFile(FSharpSymbol symbol, FSharpCatalogItem item)
     {
@@ -400,24 +550,8 @@ public sealed partial class FSharpSymbolQueryService
         }
 
         var declaredFile = declarationLocation.Value.FileName;
-        return item.Locations.Any(location => SameDocumentPath(location.FilePath, declaredFile));
-    }
-
-    private static bool InheritsFrom(FSharpCatalogItem candidate, string baseName, IReadOnlyList<FSharpCatalogItem> catalog)
-    {
-        var current = candidate.BaseTypeName;
-        var guard = 0;
-        while (!string.IsNullOrWhiteSpace(current) && guard++ < 16)
-        {
-            if (string.Equals(current, baseName, StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            current = catalog.FirstOrDefault(c => c.SignatureQualifiedName == current)?.BaseTypeName;
-        }
-
-        return false;
+        return item.Locations.Any(location =>
+            location.FilePath is not null && SameIdentityPath(location.FilePath, declaredFile));
     }
 
     private static FSharpSymbolUse? FindEnclosingDefinition(
@@ -474,9 +608,10 @@ public sealed partial class FSharpSymbolQueryService
     private static int RangeSize(FcsRange range) =>
         ((range.EndLine - range.StartLine) * 1_000_000) + (range.EndColumn - range.StartColumn);
 
-    private ReferenceLocationItem ToReference(long epoch, string projectId, string file, FcsRange range, string kind)
+    private ReferenceLocationItem ToReference(
+        long epoch, string projectId, string file, FcsRange range, string kind, FSharpSymbol symbol)
     {
-        var loc = ToLocation(epoch, file, range);
+        var loc = ToLocation(epoch, file, range, symbol);
         return new ReferenceLocationItem(
             loc.DeclarationAvailability,
             loc.Origin,
@@ -491,21 +626,21 @@ public sealed partial class FSharpSymbolQueryService
             kind);
     }
 
-    private SymbolLocation ToLocation(long epoch, string file, FcsRange range)
+    private SymbolLocation ToLocation(long epoch, string file, FcsRange range, FSharpSymbol? symbol = null)
     {
         if (TryGetSnapshot(epoch, file, out var path, out var text))
         {
-            var (start, length) = ToSpan(text, range);
+            var span = ToUseSpan(text, range, symbol);
             return new SymbolLocation(
                 DeclarationAvailability.InSource,
                 SymbolOrigin.Handwritten,
                 path,
-                start,
-                length,
-                range.StartLine,
-                range.StartColumn + 1,
-                range.EndLine,
-                range.EndColumn + 1);
+                span.Start,
+                span.Length,
+                span.Line,
+                span.Column,
+                span.EndLine,
+                span.EndColumn);
         }
 
         // No snapshot text: keep FilePath but leave every coordinate null — a
@@ -520,6 +655,26 @@ public sealed partial class FSharpSymbolQueryService
             null,
             null,
             null);
+    }
+
+    private static (int Start, int Length, int Line, int Column, int EndLine, int EndColumn) ToUseSpan(
+        string text, FcsRange range, FSharpSymbol? symbol)
+    {
+        var (start, length) = ToSpan(text, range);
+        var normalized = symbol is null ? null : NormalizeAccessor(symbol);
+        if (range.StartLine == range.EndLine &&
+            normalized is FSharpMemberOrFunctionOrValue or FSharpField or FSharpUnionCase)
+        {
+            var name = normalized.DisplayName;
+            var slice = text.Substring(start, length);
+            if (!string.IsNullOrEmpty(name) && slice.EndsWith("." + name, StringComparison.Ordinal) &&
+                slice.Split('.').All(PrettyNaming.IsIdentifierName))
+            {
+                return (start + length - name.Length, name.Length, range.EndLine,
+                    range.EndColumn - name.Length + 1, range.EndLine, range.EndColumn + 1);
+            }
+        }
+        return (start, length, range.StartLine, range.StartColumn + 1, range.EndLine, range.EndColumn + 1);
     }
 
     private static (PagedResult<T>? Success, SymbolQueryError? Error) Page<T>(
@@ -684,10 +839,14 @@ public sealed partial class FSharpSymbolQueryService
     private static IEnumerable<FSharpProjectSnapshot> FSharpDependents(
         FSharpWorkspaceSnapshot snapshot,
         FSharpProjectSnapshot defining) =>
-        defining.DependentProjects
-            .Where(d => string.Equals(d.Language, LanguageAdapters.FSharpLanguage, StringComparison.Ordinal))
-            .Select(d => snapshot.FindProject(d.ProjectId))
-            .OfType<FSharpProjectSnapshot>()
+        snapshot.Projects
+            .Where(project => !string.Equals(project.ProjectId, defining.ProjectId, StringComparison.OrdinalIgnoreCase))
+            .Where(project =>
+                defining.DependentProjects.Any(dependent =>
+                    string.Equals(dependent.Language, LanguageAdapters.FSharpLanguage, StringComparison.Ordinal) &&
+                    string.Equals(dependent.ProjectId, project.ProjectId, StringComparison.OrdinalIgnoreCase)) ||
+                DependencyScope(snapshot, project).Any(dependency =>
+                    string.Equals(dependency.ProjectId, defining.ProjectId, StringComparison.OrdinalIgnoreCase)))
             .OrderBy(p => p.Name, StringComparer.Ordinal)
             .ThenBy(p => p.ProjectId, StringComparer.Ordinal);
 
@@ -703,7 +862,8 @@ public sealed partial class FSharpSymbolQueryService
         frontier.Enqueue(defining);
         while (frontier.Count > 0)
         {
-            foreach (var reference in frontier.Dequeue().ProjectReferences)
+            var current = frontier.Dequeue();
+            foreach (var reference in current.ProjectReferences)
             {
                 if (!seen.Add(reference.ProjectId))
                 {
@@ -716,6 +876,21 @@ public sealed partial class FSharpSymbolQueryService
                     scope.Add(dep);
                     frontier.Enqueue(dep);
                 }
+            }
+
+            foreach (var path in current.References)
+            {
+                var owners = snapshot.ProjectOutputs
+                    .Where(output => output.Paths.Any(candidate => SameIdentityPath(candidate, path)))
+                    .Select(output => snapshot.FindProject(output.ProjectId))
+                    .OfType<FSharpProjectSnapshot>()
+                    .Take(2).ToArray();
+                if (owners.Length != 1 || !seen.Add(owners[0].ProjectId))
+                {
+                    continue;
+                }
+                scope.Add(owners[0]);
+                frontier.Enqueue(owners[0]);
             }
         }
 
@@ -733,14 +908,49 @@ public sealed partial class FSharpSymbolQueryService
             : $" C#/VB dependent projects were not searched: {DescribeDependents(foreign)}.";
     }
 
-    private static FSharpSymbolUse? DefiningUse(FSharpCheckProjectResults? check, FSharpCatalogItem item) =>
-        check?.GetAllUsesOfAllSymbols(null)
-            .FirstOrDefault(use => use.IsFromDefinition && SameSymbol(use.Symbol, item));
+    private static bool SameSymbolUse(
+        FSharpSymbol symbol,
+        FSharpCatalogItem item,
+        FSharpProjectSnapshot scanned,
+        IReadOnlyList<FSharpCatalogItem> local,
+        FSharpWorkspaceSnapshot snapshot)
+    {
+        if (!SameSymbol(symbol, item))
+        {
+            return false;
+        }
 
-    /// <summary>Route-A checks hand the defining symbol across projects: logical
-    /// identity is the primary match, the fully-qualified catalog signature is the
-    /// fallback — property uses bind accessor symbols which are not
-    /// IsEffectivelySameAs-equal to the resolved property.</summary>
-    private static bool SameSymbolUse(FSharpSymbol symbol, FSharpCatalogItem item, FSharpSymbol? target) =>
-        (target is not null && symbol.IsEffectivelySameAs(target)) || SameSymbol(symbol, item);
+        if (string.Equals(scanned.ProjectId, item.ProjectId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (local.Any(candidate =>
+                string.Equals(candidate.SignatureQualifiedName, item.SignatureQualifiedName, StringComparison.Ordinal) &&
+                SameSymbol(symbol, candidate)))
+        {
+            return false;
+        }
+
+        var defining = snapshot.FindProject(item.ProjectId);
+        return defining is not null &&
+            (defining.DependentProjects.Any(dependent =>
+                 string.Equals(dependent.ProjectId, scanned.ProjectId, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(dependent.Language, LanguageAdapters.FSharpLanguage, StringComparison.Ordinal)) ||
+             DependencyScope(snapshot, scanned).Any(dependency =>
+                 string.Equals(dependency.ProjectId, item.ProjectId, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static bool SameIdentityPath(string left, string right)
+    {
+        try
+        {
+            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
 }
