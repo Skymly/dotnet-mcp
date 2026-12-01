@@ -83,7 +83,7 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 stdio only. Framework-dependent .NET tool; NativeAOT is not required.
 
-Typical agent loop: `workspace_open` (returns immediately) → poll `workspace_status` until `ready` → `symbol_resolve` → navigation / attribution. Prefer a `.slnf` or a single project for a large solution. `.slnf` entries already in the workspace (duplicates, or projects an earlier entry pulled in transitively) are skipped and named in the load warnings rather than failing the open.
+Typical agent loop: `workspace_open` (returns immediately; check for a policy error) → poll `workspace_status` only while `loading` → on `ready`, `symbol_resolve` → navigation / attribution for C# / VB. On `failed`, inspect `error`, `errorCode` and `suggestedAction`; on `cancelled`, stop; on `idle`, open a workspace first. For `fsharp:` handles, skip attribution. Prefer a `.slnf` or a single project for a large solution. `.slnf` entries already in the workspace (duplicates, or projects an earlier entry pulled in transitively) are skipped and named in the load warnings rather than failing the open.
 
 For agent setup, [`docs/agent-guidance.md`](docs/agent-guidance.md) holds a copy-paste block for a consuming repo's `AGENTS.md` / `CLAUDE.md` — the loop, the 1-based position model, and the preview → apply write rule. The server also sends the same brief in the initialize result `instructions` and ships `trace_symbol` / `safe_rename` prompts that walk an agent through the two core workflows.
 
@@ -158,7 +158,7 @@ The indivisible scan units are a document for dynamic invocations and source ref
 
 The scan cursors for `project_diagnostics` and `xaml_diagnostics` are authenticated and process-local; they cannot be resumed after a server restart. Large scan state is retained in a bounded server cache, so eviction can also make an issued cursor stale before its TTL. In either case, restart that query without a cursor. If one continuation state exceeds the server's capacity, the tool returns `SoftBudgetExceeded` without a cursor instead: query diagnostics by individual `projectId`, or narrow/split the XAML document or use targeted XAML resolution.
 
-`workspace_open` never blocks the MCP request. Clients that do not opt into MCP Tasks should poll `workspace_status`. `workspace_status.watcher` is `ok`, `lost`, or `off`; `lost` means file watching failed and a restart was attempted. Details: `spikes/s3-mcp-long-running/CONCLUSIONS.md`. That note separates the spike `jobId` shape from the product DTO, which has no `jobId`.
+`workspace_open` never blocks the MCP request. Clients that do not opt into MCP Tasks should poll `workspace_status` while loading and handle terminal phases as above. `workspace_status.watcher` is `ok`, `lost`, or `off`; `lost` means file watching failed and a restart was attempted. Details: `spikes/s3-mcp-long-running/CONCLUSIONS.md`. That note separates the spike `jobId` shape from the product DTO, which has no `jobId`.
 
 ## Development / CI
 
@@ -217,5 +217,7 @@ dotnet run --project src/DotNetMcp.Server -- --roots /path/to/repo
 dotnet pack src/DotNetMcp.Server -c Release -o ./artifacts
 dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to/repo
 ```
+
+Agent 工作流程：`workspace_open` 后先检查直接返回的策略错误；仅在 `loading` 时轮询 `workspace_status`，`ready` 时解析符号，`failed` 时查看 `error`、`errorCode` 和 `suggestedAction`，`cancelled` 时停止，`idle` 时先打开工作区。F# 句柄跳过归因，直接查询定义和引用。
 
 Agent 接入：[docs/agent-guidance.md](docs/agent-guidance.md) 提供可直接粘贴到消费方 `AGENTS.md` / `CLAUDE.md` 的片段；服务器 initialize 结果携带相同的 `instructions`，并附带 `trace_symbol` / `safe_rename` 两个 prompt。

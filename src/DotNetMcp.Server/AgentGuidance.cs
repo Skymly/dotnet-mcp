@@ -19,12 +19,10 @@ internal static class AgentGuidance
     /// the write rule, and the position model and stops.
     /// </summary>
     internal const string ServerInstructions =
-        "dotnet-mcp: compiler-accurate .NET symbol tools (C# / VB / F#). For symbol work — navigation, " +
-        "references, callers, implementations, attribution, rename — prefer these tools over text search: " +
-        "grep cannot see overloads, partial classes, source-generated members, XAML bindings, or " +
-        "cross-project references.\n" +
+        "dotnet-mcp: compiler-accurate .NET symbol tools (C# / VB / F#). Prefer these to text search: " +
+        "grep misses overloads, partial classes, generated members, XAML bindings, and cross-project references.\n" +
         "Loop: workspace_open (returns at once; loading runs MSBuild plus project analyzers — never open " +
-        "untrusted trees) → poll workspace_status until phase = ready → symbol_resolve (name → " +
+        "untrusted trees) → poll workspace_status only while loading. On failed, read error, errorCode and suggestedAction; on cancelled or idle stop. On ready → symbol_resolve (name → " +
         "SymbolHandle) or symbol_resolve_at (path + line + column → SymbolHandle) → then symbol_summary, " +
         "symbol_goto_definition, symbol_source, symbol_attribution, symbol_find_references, " +
         "symbol_find_callers, symbol_find_implementations, symbol_type_hierarchy.\n" +
@@ -69,16 +67,17 @@ public static class AgentPrompts
             "Entry — resolve a verifiable SymbolHandle:\n" + entry + "\n\n" +
             "On the returned handle, in order:\n" +
             "1. symbol_summary — kind, containing symbol, projectId.\n" +
-            "2. symbol_attribution — Handwritten vs SourceGenerator(Assembly::Type@Version), plus " +
+            "2. C# / VB handles only: symbol_attribution — Handwritten vs SourceGenerator(Assembly::Type@Version), plus " +
             "triggers[] locating the handwritten code that caused a generated member (a partial " +
             "counterpart, a trigger attribute, or a XAML element). For a type check the members map too.\n" +
+            "For an fsharp: handle, skip attribution and continue directly to definition and references.\n" +
             "3. symbol_goto_definition — every declaration location, including source-generated trees.\n" +
             "4. symbol_find_references — every use site; Exact XAML usages (bindings, x:Class, element " +
             "types, x:Name, event handlers) follow source hits in the same paged stream with xamlUsage " +
             "set. Page with nextCursor instead of restarting.\n" +
             "5. As needed: symbol_find_callers (methods), symbol_find_implementations / " +
             "symbol_type_hierarchy (types), symbol_source for declaration text.\n\n" +
-            "Report the handle, kind, origin + generator, trigger locations, and references grouped by file.");
+            "Report the handle, kind, definition and references grouped by file. For C# / VB, also report origin, generator and trigger locations.");
     }
 
     [McpServerPrompt(Name = "safe_rename"), Description(

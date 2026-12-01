@@ -1,8 +1,11 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Reflection;
+using DotNetMcp.Core;
 using DotNetMcp.Server;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
@@ -13,6 +16,10 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class AgentGuidanceSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public AgentGuidanceSeamTests(ITestOutputHelper output) => _output = output;
+
     [Fact]
     public async Task initialize_result_carries_the_standard_loop_instructions()
     {
@@ -38,6 +45,8 @@ public class AgentGuidanceSeamTests
         Assert.Contains("1-based", instructions, StringComparison.Ordinal);
         Assert.Contains("preview", instructions, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("MSBuild", instructions, StringComparison.Ordinal);
+        Assert.Contains("poll workspace_status only while loading", instructions, StringComparison.Ordinal);
+        Assert.Contains("On failed, read error, errorCode and suggestedAction; on cancelled or idle stop.", instructions, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -91,6 +100,137 @@ public class AgentGuidanceSeamTests
         Assert.Contains("triggers[]", text, StringComparison.Ordinal);
         Assert.Contains("symbol_find_references", text, StringComparison.Ordinal);
         Assert.Contains("xamlUsage", text, StringComparison.Ordinal);
+        Assert.Contains("C# / VB handles only: symbol_attribution", text, StringComparison.Ordinal);
+        Assert.Contains("For an fsharp: handle, skip attribution and continue directly to definition and references.", text, StringComparison.Ordinal);
+        Assert.Contains("For C# / VB, also report origin, generator and trigger locations.", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task trace_prompt_guides_real_fsharp_symbol_through_definition_and_reference()
+    {
+        var root = CreateTempDir("trace-fsharp");
+        var projectPath = Path.Combine(root, "Trace.fsproj");
+        var sourcePath = Path.Combine(root, "Api.fs");
+        const string source = "namespace Trace\ntype Widget = { Value: int }\nmodule Usage =\n    let useIt (item: Widget) = item.Value\n";
+        try
+        {
+            await File.WriteAllTextAsync(projectPath,
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><Compile Include=\"Api.fs\" /></ItemGroup></Project>");
+            await File.WriteAllTextAsync(sourcePath, source);
+            await RestoreAsync(projectPath, root);
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                solutionLoader: null, softBudgetOptions: new SoftBudgetOptions
+                {
+                    SingleProjectCompile = TimeSpan.FromSeconds(30),
+                    FindRefsScoped = TimeSpan.FromSeconds(30)
+                });
+            var prompt = RenderedText(await fx.Client.GetPromptAsync("trace_symbol",
+                new Dictionary<string, object?> { ["name"] = "Trace.Widget" }));
+            Assert.Contains("For an fsharp: handle, skip attribution", prompt, StringComparison.Ordinal);
+            Assert.Contains("C# / VB handles only: symbol_attribution", prompt, StringComparison.Ordinal);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, projectPath, WorkspaceReady.MsBuildTimeout);
+            var projects = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            Assert.True(projects.IsError is not true, InProcessMcpFixture.TextOf(projects));
+            var projectId = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projects).Projects).ProjectId;
+            var resolved = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "Trace.Widget", ["projectId"] = projectId });
+            Assert.True(resolved.IsError is not true, InProcessMcpFixture.TextOf(resolved));
+            var symbol = InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(resolved);
+            Assert.StartsWith("fsharp:", symbol.Handle, StringComparison.Ordinal);
+            var args = new Dictionary<string, object?> { ["handle"] = symbol.Handle };
+            var summary = await fx.Client.CallToolAsync("symbol_summary", args);
+            Assert.True(summary.IsError is not true, InProcessMcpFixture.TextOf(summary));
+            var summaryBody = InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(summary);
+            Assert.Equal(symbol.Handle, summaryBody.Handle);
+            Assert.Equal(symbol.Summary.Kind, summaryBody.Summary.Kind);
+            var definition = await fx.Client.CallToolAsync("symbol_goto_definition", args);
+            Assert.True(definition.IsError is not true, InProcessMcpFixture.TextOf(definition));
+            var definitionBody = InProcessMcpFixture.Deserialize<SymbolDefinitionResultDto>(definition);
+            Assert.Contains(definitionBody.Locations, location =>
+                location.FilePath == sourcePath && location.Line == 2 && location.Column == 6);
+            var references = await fx.Client.CallToolAsync("symbol_find_references", args);
+            Assert.True(references.IsError is not true, InProcessMcpFixture.TextOf(references));
+            var page = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(references);
+            Assert.False(page.Truncated);
+            var useStart = source.IndexOf("item: Widget", StringComparison.Ordinal) + "item: ".Length;
+            var use = Assert.Single(page.Items, item => item.Kind == "Reference" && item.FilePath == sourcePath &&
+                item.Start == useStart && item.Length == "Widget".Length);
+            _output.WriteLine($"prompt trace: handle={symbol.Handle}, kind={summaryBody.Summary.Kind}, definition=2:6, reference={use.Start}+{use.Length}");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task missing_nested_filter_project_reports_failed_status_without_error_envelope()
+    {
+        var root = CreateTempDir("failed-filter");
+        var solution = Path.Combine(root, "App.slnx");
+        var filter = Path.Combine(root, "Missing.slnf");
+        Directory.CreateDirectory(Path.Combine(root, "Nested"));
+        try
+        {
+            await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+            await File.WriteAllTextAsync(filter,
+                """{"solution":{"path":"App.slnx","projects":["Nested/Ghost.csproj"]}}""");
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), solutionLoader: null);
+            var open = await fx.Client.CallToolAsync("workspace_open", new Dictionary<string, object?> { ["path"] = filter });
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+            var clock = Stopwatch.StartNew();
+            while (true)
+            {
+                var response = await fx.Client.CallToolAsync("workspace_status", new Dictionary<string, object?>());
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var status = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(response);
+                if (status.Phase == "failed")
+                {
+                    Assert.Contains("Ghost.csproj", status.Error, StringComparison.OrdinalIgnoreCase);
+                    Assert.Null(status.ErrorCode);
+                    Assert.Contains("Inspect error", status.SuggestedAction, StringComparison.Ordinal);
+                    _output.WriteLine($"phase={status.Phase}, error={status.Error}, errorCode={status.ErrorCode ?? "(omitted)"}, action={status.SuggestedAction}");
+                    break;
+                }
+                Assert.Equal("loading", status.Phase);
+                Assert.True(clock.Elapsed < WorkspaceReady.MsBuildTimeout, $"workspace still {status.Phase}");
+                await Task.Delay(50);
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static async Task RestoreAsync(string project, string root)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            ArgumentList = { "restore", project, "--disable-parallel", "-p:NuGetAudit=false" }
+        };
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try { await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout); }
+        catch { if (!process.HasExited) process.Kill(entireProcessTree: true); throw; }
+        Assert.True(process.ExitCode == 0, (await stdout) + (await stderr));
+    }
+
+    private static string CreateTempDir(string name)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"dotnet-mcp-guidance-{name}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        return root;
+    }
+
+    private static void TryDelete(string root)
+    {
+        try { Directory.Delete(root, recursive: true); } catch { }
     }
 
     [Fact]
@@ -211,6 +351,21 @@ public class AgentGuidanceSeamTests
         {
             Assert.Contains(term, snippet, StringComparison.Ordinal);
         }
+        foreach (var term in new[] { "loading", "ready", "failed", "cancelled", "idle", "errorCode", "suggestedAction", "fsharp:" })
+        {
+            Assert.Contains(term, snippet, StringComparison.Ordinal);
+            Assert.Contains(term, readme, StringComparison.Ordinal);
+        }
+        var chineseStart = readme.IndexOf("## 中文", StringComparison.Ordinal);
+        Assert.True(chineseStart >= 0);
+        var english = readme[..chineseStart];
+        var chinese = readme[chineseStart..];
+        foreach (var term in new[] { "workspace_open", "workspace_status", "loading", "ready", "failed", "cancelled", "idle", "errorCode", "suggestedAction" })
+        {
+            Assert.Contains(term, english, StringComparison.Ordinal);
+            Assert.Contains(term, chinese, StringComparison.Ordinal);
+        }
+        Assert.Contains("F#", chinese, StringComparison.Ordinal);
     }
 
     private static string RenderedText(GetPromptResult result)
