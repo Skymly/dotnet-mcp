@@ -54,7 +54,7 @@ public static class ServerHost
         [
             sp.GetRequiredService<RoslynLanguageAdapter>(),
             sp.GetRequiredService<FSharpSymbolQueryService>(),
-        ]));
+        ], sp.GetRequiredService<SoftBudgetOptions>()));
         services.AddSingleton<DiagnosticFixService>();
         services.AddSingleton<CodeRefactoringService>();
         services.AddSingleton<DiagnosticQueryService>();

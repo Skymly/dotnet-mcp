@@ -53,6 +53,54 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         string? projectId = null,
         CancellationToken cancellationToken = default)
     {
+        var callerCancellation = ResolveBudgetContext.CallerCancellation.Value ?? cancellationToken;
+        callerCancellation.ThrowIfCancellationRequested();
+        using var deadline = ResolveBudgetContext.CallerCancellation.Value is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (deadline is not null)
+        {
+            if (_softBudgets.SingleProjectCompile <= TimeSpan.Zero) deadline.Cancel();
+            else deadline.CancelAfter(_softBudgets.SingleProjectCompile);
+        }
+        var budgetToken = deadline?.Token ?? cancellationToken;
+        var matches = new List<(Project Project, ISymbol Symbol)>();
+        try
+        {
+            var result = await ResolveByNameCoreAsync(session, name, projectId, matches, budgetToken)
+                .ConfigureAwait(false);
+            callerCancellation.ThrowIfCancellationRequested();
+            if (result.Error is SoftBudgetExceededError) return result;
+            budgetToken.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested && budgetToken.IsCancellationRequested)
+        {
+            var projects = session.Solution.Projects
+                .Where(p => IsSupportedRoslynLanguage(p.Language))
+                .Where(p => string.IsNullOrWhiteSpace(projectId) ||
+                    string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
+                .Take(5).ToArray();
+            var candidates = matches.Select(m => m.Project.Id.Id.ToString("D")).Distinct().Take(5).ToArray();
+            var warm = session is IWorkspaceSessionCaches cache
+                ? projects.Where(p => cache.CompilationCache.TryGet(p.Id, out _))
+                    .Select(p => p.Id.Id.ToString("D")).ToArray()
+                : [];
+            var candidateText = candidates.Length == 0 ? "" : $" Candidates observed in projectId(s): {string.Join(", ", candidates)}.";
+            var hintText = warm.Length == 0 ? "" : $" Unverified warm scope projectId(s): {string.Join(", ", warm)}.";
+            var coverage = projects.Length == 0 ? "" : $" Not scanned or coverage unverified in sampled scope: {DescribeUnscanned(projects.Select(p => p.Name).ToArray())}.";
+            var suggestion = warm.Length == 0
+                ? "Pass projectId from workspace_list_projects, or retry symbol_resolve."
+                : $"Unverified scope hint: retry symbol_resolve with projectId '{warm[0]}'.";
+            return (null, new SoftBudgetExceededError(
+                $"Timed out while resolving '{name}'.{candidateText}{hintText}{coverage}", suggestion));
+        }
+    }
+
+    private async Task<(SymbolResolveSuccess? Success, SymbolQueryError? Error)> ResolveByNameCoreAsync(
+        IWorkspaceSession session, string name, string? projectId,
+        List<(Project Project, ISymbol Symbol)> matches, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(name))
         {
             return (null, new SymbolNotFoundError(
@@ -61,14 +109,13 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         }
 
         var solution = session.Solution;
-        var projects = FilterProjects(solution, projectId, out var projectFilterError);
+        var projects = FilterProjects(solution, projectId, out var projectFilterError, cancellationToken);
         if (projectFilterError is not null)
         {
             return (null, projectFilterError);
         }
 
         var query = name.Trim();
-        var matches = new List<(Project Project, ISymbol Symbol)>();
         ResolveScanOutcome outcome;
         if (string.IsNullOrWhiteSpace(projectId))
         {
@@ -91,6 +138,14 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             ? " For a 'Type.Member' name, resolve the type part with symbol_resolve first, then call symbol_members on its handle."
             : string.Empty;
 
+        if (outcome.TimedOut && matches.Count > 0)
+        {
+            var ids = matches.Select(m => m.Project.Id.Id.ToString("D")).Distinct().Take(5).ToArray();
+            return (null, new SoftBudgetExceededError(
+                $"Timed out while resolving '{name}' after finding a candidate in projectId(s): {string.Join(", ", ids)}{outcome.DescribeCoverage()}.",
+                $"Call symbol_resolve with projectId '{ids[0]}' to use the found candidate, or pick another listed projectId." + memberHint));
+        }
+
         if (matches.Count == 0)
         {
             if (outcome.TimedOut)
@@ -107,12 +162,13 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         for (var i = 0; i < matches.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var (usageProject, candidate) = matches[i];
             matches[i] = await SourceOwnerAsync(solution, usageProject, candidate, cancellationToken)
                 .ConfigureAwait(false);
         }
         matches = matches
-            .DistinctBy(m => (m.Project.Id.Id, HandleSignature(m.Symbol)))
+            .DistinctBy(m => (m.Project.Id.Id, HandleSignature(m.Symbol), m.Symbol.ContainingAssembly?.Identity))
             .ToList();
 
         if (matches.Count > 1)
@@ -134,22 +190,6 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             return (null, new SymbolAmbiguousError(
                 $"Symbol '{name}' matched {matches.Count} candidates in projectId {projectIds[0]}: {listed}.",
                 "Pass a signature-qualified name to symbol_resolve, or resolve the containing type first and call symbol_members on its handle."));
-        }
-
-        if (outcome.TimedOut)
-        {
-            var candidateIds = matches
-                .Select(m => m.Project.Id.Id.ToString("D"))
-                .Distinct()
-                .Take(5)
-                .ToList();
-            var ids = string.Join(", ", candidateIds);
-            var unscanned = outcome.UnscannedNames.Count > 0
-                ? $" {outcome.UnscannedNames.Count} candidate project unit(s) were not scanned: {DescribeUnscanned(outcome.UnscannedNames)}."
-                : string.Empty;
-            return (null, new SoftBudgetExceededError(
-                $"Timed out while resolving '{name}' after finding a candidate in projectId(s): {ids}.{unscanned}",
-                $"Call symbol_resolve with projectId '{candidateIds[0]}' to use the found candidate, or pick another listed projectId." + memberHint));
         }
 
         var (projectHit, symbolHit) = matches[0];
@@ -690,6 +730,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         var remainingTestLike = new List<Project>();
         foreach (var project in projects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var testLike = IsTestLikeProject(project.Name);
             if (cache is not null && cache.CompilationCache.TryGet(project.Id, out _))
             {
@@ -701,23 +742,13 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             }
         }
 
-        AddWarmResolveMatches(cache, warmMain, query, matches);
-        AddWarmResolveMatches(cache, warmTestLike, query, matches);
+        AddWarmResolveMatches(cache, warmMain, query, matches, cancellationToken);
+        AddWarmResolveMatches(cache, warmTestLike, query, matches, cancellationToken);
 
         var segment = query.Split('.', 2)[0];
         var named = remainingMain.Where(p => ProjectNameLooksLike(p, segment)).ToList();
         var rest = remainingMain.Except(named).ToList();
         var ordered = named.Concat(rest).Concat(remainingTestLike).ToList();
-
-        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (_softBudgets.SingleProjectCompile <= TimeSpan.Zero)
-        {
-            budgetCts.Cancel();
-        }
-        else
-        {
-            budgetCts.CancelAfter(_softBudgets.SingleProjectCompile);
-        }
 
         var scannedIds = new HashSet<ProjectId>();
         var ruledOutIds = new HashSet<ProjectId>();
@@ -728,7 +759,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             // source-declaration index first so only plausible candidates are
             // compiled (issue #550). The check itself rides the same budget.
             var candidates = await ResolveScanGate
-                .ClassifyAsync(ordered, query, budgetCts.Token)
+                .ClassifyAsync(ordered, query, cancellationToken)
                 .ConfigureAwait(false);
 
             foreach (var project in ordered)
@@ -746,8 +777,8 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                     continue;
                 }
 
-                budgetCts.Token.ThrowIfCancellationRequested();
-                await AddResolveMatchesAsync(session, project, query, matches, budgetCts.Token)
+                cancellationToken.ThrowIfCancellationRequested();
+                await AddResolveMatchesAsync(session, project, query, matches, cancellationToken)
                     .ConfigureAwait(false);
                 scannedIds.Add(project.Id);
             }
@@ -765,15 +796,15 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                         continue;
                     }
 
-                    budgetCts.Token.ThrowIfCancellationRequested();
-                    await AddResolveMatchesAsync(session, project, query, matches, budgetCts.Token)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await AddResolveMatchesAsync(session, project, query, matches, cancellationToken)
                         .ConfigureAwait(false);
                     scannedIds.Add(project.Id);
                     ruledOutIds.Remove(project.Id);
                 }
             }
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
         }
@@ -795,7 +826,8 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         IWorkspaceSessionCaches? cache,
         IEnumerable<Project> projects,
         string query,
-        List<(Project Project, ISymbol Symbol)> matches)
+        List<(Project Project, ISymbol Symbol)> matches,
+        CancellationToken cancellationToken)
     {
         if (cache is null)
         {
@@ -804,12 +836,13 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         foreach (var project in projects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!cache.CompilationCache.TryGet(project.Id, out var warm))
             {
                 continue;
             }
 
-            foreach (var symbol in FindSymbols(warm, query))
+            foreach (var symbol in FindSymbols(warm, query, cancellationToken))
             {
                 matches.Add((project, symbol));
             }
@@ -833,7 +866,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             return;
         }
 
-        foreach (var symbol in FindSymbols(compilation, query))
+        foreach (var symbol in FindSymbols(compilation, query, cancellationToken))
         {
             matches.Add((project, symbol));
         }
@@ -873,23 +906,31 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
     private static IReadOnlyList<Project> FilterProjects(
         Solution solution,
         string? projectId,
-        out SymbolQueryError? error)
+        out SymbolQueryError? error,
+        CancellationToken cancellationToken = default)
     {
         error = null;
-        var supported = solution.Projects
-            .Where(p => IsSupportedRoslynLanguage(p.Language))
-            .ToArray();
+        var supported = new List<Project>();
+        foreach (var project in solution.Projects)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsSupportedRoslynLanguage(project.Language)) supported.Add(project);
+        }
 
         if (string.IsNullOrWhiteSpace(projectId))
         {
             return supported;
         }
 
-        var match = supported
-            .Where(p => string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        var match = new List<Project>();
+        foreach (var project in supported)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(project.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
+                match.Add(project);
+        }
 
-        if (match.Length == 0)
+        if (match.Count == 0)
         {
             error = new SymbolNotFoundError(
                 $"No project with projectId '{projectId}' is in the ready workspace.",
@@ -899,18 +940,24 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         return match;
     }
 
-    private static IEnumerable<ISymbol> FindSymbols(Compilation compilation, string query)
+    private static IEnumerable<ISymbol> FindSymbols(Compilation compilation, string query, CancellationToken cancellationToken)
     {
-        var byMetadata = compilation.GetTypeByMetadataName(query);
-        if (byMetadata is not null)
+        cancellationToken.ThrowIfCancellationRequested();
+        var byMetadata = compilation.GetTypesByMetadataName(query);
+        if (!byMetadata.IsEmpty)
         {
-            yield return byMetadata;
+            foreach (var match in byMetadata)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return match;
+            }
             yield break;
         }
 
         var queryHasDot = query.Contains('.');
-        foreach (var type in EnumerateAllTypes(compilation.GlobalNamespace))
+        foreach (var type in EnumerateAllTypes(compilation.GlobalNamespace, cancellationToken))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var typePath = ResolvePath(type);
             if (MatchesResolvePath(typePath, query) ||
                 MatchesResolvePath(type.ToDisplayString(SymbolDisplayFormats.SignatureQualified), query))
@@ -921,6 +968,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
             foreach (var member in type.GetMembers())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (member.Kind is SymbolKind.NamedType or SymbolKind.Namespace)
                 {
                     continue;
@@ -1012,11 +1060,13 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         return null;
     }
 
-    private static IEnumerable<INamedTypeSymbol> EnumerateAllTypes(INamespaceSymbol ns)
+    private static IEnumerable<INamedTypeSymbol> EnumerateAllTypes(INamespaceSymbol ns, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (var type in ns.GetTypeMembers())
         {
-            foreach (var t in EnumerateTypeAndNested(type))
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var t in EnumerateTypeAndNested(type, cancellationToken))
             {
                 yield return t;
             }
@@ -1024,19 +1074,21 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         foreach (var child in ns.GetNamespaceMembers())
         {
-            foreach (var t in EnumerateAllTypes(child))
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var t in EnumerateAllTypes(child, cancellationToken))
             {
                 yield return t;
             }
         }
     }
 
-    private static IEnumerable<INamedTypeSymbol> EnumerateTypeAndNested(INamedTypeSymbol type)
+    private static IEnumerable<INamedTypeSymbol> EnumerateTypeAndNested(INamedTypeSymbol type, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         yield return type;
         foreach (var nested in type.GetTypeMembers())
         {
-            foreach (var t in EnumerateTypeAndNested(nested))
+            foreach (var t in EnumerateTypeAndNested(nested, cancellationToken))
             {
                 yield return t;
             }

@@ -13,6 +13,39 @@ namespace DotNetMcp.Tests;
 public class FsharpCrossProjectSeamTests
 {
     [Fact]
+    public async Task FsharpQuerySemantics_unscoped_ambiguous_fsharp_fallback_reports_both_projects()
+    {
+        var root = CreateTempDir("ambiguous-fsharp");
+        try
+        {
+            var solution = await CreateSameNameSolutionAsync(root);
+            Directory.CreateDirectory(Path.Combine(root, "Other"));
+            await File.WriteAllTextAsync(Path.Combine(root, "Other", "Other.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+            await File.WriteAllTextAsync(Path.Combine(root, "Other", "Other.cs"), "namespace Other; public class Marker { }");
+            var slnx = await File.ReadAllTextAsync(solution);
+            await File.WriteAllTextAsync(solution, slnx.Replace("</Solution>",
+                "  <Project Path=\"Other/Other.csproj\" />\n</Solution>", StringComparison.Ordinal));
+            await BuildAsync(solution);
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), solutionLoader: null,
+                softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = TimeSpan.FromSeconds(30) });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution, WorkspaceReady.MsBuildTimeout);
+            var ids = await ProjectIdsAsync(fx);
+            var result = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "Shared.Api.work" });
+            Assert.True(result.IsError is true, InProcessMcpFixture.TextOf(result));
+            var error = InProcessMcpFixture.TextOf(result);
+            Assert.Contains("SymbolAmbiguous", error, StringComparison.Ordinal);
+            Assert.Contains(ids["Alpha"], error, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(ids["Beta"], error, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
     public async Task same_named_independent_fsharp_projects_do_not_share_references()
     {
         var root = CreateTempDir("identity");

@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Reflection.Metadata;
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 
@@ -9,14 +12,14 @@ namespace DotNetMcp.Core;
 /// project unit of a multi-hundred-project workspace just to enumerate its symbols
 /// cannot finish inside the resolve soft budget, so cold projects are classified
 /// first without paying a compilation: a project is a candidate when Roslyn's
-/// source-declaration index reports a declaration whose name could satisfy the
-/// query, or when it carries analyzer references — source-generator output is not
-/// in the declaration index. Non-candidate projects are skipped entirely unless a
-/// fallback metadata scan is still needed.
+/// source-declaration or referenced-metadata names could satisfy the query, or
+/// when it carries analyzer references. Non-candidate projects are skipped
+/// unless a dotted-name metadata fallback is still needed.
 /// </summary>
 internal static class ResolveScanGate
 {
     private const int MaxParallelProjects = 8;
+    private static readonly ConditionalWeakTable<MetadataId, MetadataNameIndex> MetadataNames = new();
 
     /// <summary>
     /// Trailing identifier the resolve matcher can yield for <paramref name="query"/>:
@@ -58,10 +61,9 @@ internal static class ResolveScanGate
     /// <summary>
     /// The project ids in <paramref name="projects"/> that could produce a resolve
     /// match for <paramref name="query"/>. A project is kept when the declaration
-    /// index sees the queried name or the project declares analyzer references —
-    /// generator-emitted symbols never reach the index, so that path fails open.
-    /// A <see langword="null"/>-extractable name or an index failure also keeps the
-    /// project: the gate may narrow work, never correctness.
+    /// index or referenced metadata sees the queried name, or the project declares
+    /// analyzer references. A <see langword="null"/>-extractable name or an index
+    /// failure also keeps the project: the gate may narrow work, never correctness.
     /// </summary>
     public static async Task<HashSet<ProjectId>> ClassifyAsync(
         IReadOnlyList<Project> projects,
@@ -71,7 +73,7 @@ internal static class ResolveScanGate
         var simpleName = SimpleName(query);
         if (simpleName is null || projects.Count == 0)
         {
-            return AllCandidates(projects);
+            return AllCandidates(projects, cancellationToken);
         }
 
         var candidates = new ConcurrentBag<ProjectId>();
@@ -92,11 +94,12 @@ internal static class ResolveScanGate
         return candidates.ToHashSet();
     }
 
-    private static HashSet<ProjectId> AllCandidates(IReadOnlyList<Project> projects)
+    private static HashSet<ProjectId> AllCandidates(IReadOnlyList<Project> projects, CancellationToken cancellationToken)
     {
         var all = new HashSet<ProjectId>();
         foreach (var project in projects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             all.Add(project.Id);
         }
 
@@ -118,25 +121,134 @@ internal static class ResolveScanGate
 
         try
         {
+            var sourceName = AccessorSourceName(simpleName);
             var declared = await SymbolFinder
                 .FindSourceDeclarationsAsync(project, NameMatches, SymbolFilter.All, cancellationToken)
                 .ConfigureAwait(false);
-            return declared.Any();
+            if (declared.Any()) return true;
+            return await MayContainMetadataNameAsync(
+                project, MetadataQueryNames(query, simpleName), cancellationToken).ConfigureAwait(false);
+
+            bool NameMatches(string name) =>
+                string.Equals(name, simpleName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, sourceName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, query, StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith("." + simpleName, StringComparison.OrdinalIgnoreCase) ||
+                query.EndsWith("." + name, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception) when (cancellationToken is { IsCancellationRequested: false })
         {
             return true;
         }
+    }
 
-        // The predicate may see a simple name or a qualified one depending on the
-        // index's key; accepting both keeps the gate a strict superset of what
-        // FindSymbols can yield from source. Case-insensitive so VB decls cannot
-        // be ruled out by casing (over-accepting only widens candidates).
-        bool NameMatches(string name) =>
-            string.Equals(name, simpleName, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(name, query, StringComparison.OrdinalIgnoreCase) ||
-            name.EndsWith("." + simpleName, StringComparison.OrdinalIgnoreCase) ||
-            query.EndsWith("." + name, StringComparison.OrdinalIgnoreCase);
+    private static string AccessorSourceName(string name)
+    {
+        foreach (var prefix in new[] { "get_", "set_", "add_", "remove_" })
+        {
+            if (name.StartsWith(prefix, StringComparison.Ordinal) && name.Length > prefix.Length)
+                return name[prefix.Length..];
+        }
+        return name;
+    }
+
+    private static IReadOnlyList<string> MetadataQueryNames(string query, string simpleName)
+    {
+        var parts = query.Split('(', 2)[0].Split('.');
+        foreach (var part in parts)
+        {
+            if (part.Length == 0 || !(char.IsLetter(part[0]) || part[0] == '_') ||
+                part.Any(c => !(char.IsLetterOrDigit(c) || c == '_')))
+                return [simpleName];
+        }
+        return parts;
+    }
+
+    private static async Task<bool> MayContainMetadataNameAsync(
+        Project project, IReadOnlyList<string> names, CancellationToken cancellationToken)
+    {
+        foreach (var reference in project.MetadataReferences)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (reference is not PortableExecutableReference pe) return true;
+            var metadata = pe.GetMetadata();
+            IEnumerable<ModuleMetadata> modules = metadata switch
+            {
+                AssemblyMetadata assembly => assembly.GetModules(),
+                ModuleMetadata module => [module],
+                _ => throw new InvalidOperationException("Unknown metadata kind.")
+            };
+            foreach (var module in modules)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var index = MetadataNames.GetValue(module.Id, static _ => new MetadataNameIndex());
+                var available = await index.GetAsync(module, cancellationToken).ConfigureAwait(false);
+                var allPresent = true;
+                foreach (var name in names)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (available.Contains(name)) continue;
+                    allPresent = false;
+                    break;
+                }
+                if (allPresent) return true;
+            }
+        }
+        return false;
+    }
+
+    private sealed class MetadataNameIndex
+    {
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private FrozenSet<string>? _names;
+
+        public async Task<FrozenSet<string>> GetAsync(ModuleMetadata module, CancellationToken cancellationToken)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return _names ??= ReadMetadataNames(module, cancellationToken);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+    }
+
+    private static FrozenSet<string> ReadMetadataNames(ModuleMetadata module, CancellationToken cancellationToken)
+    {
+        var reader = module.GetMetadataReader();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(StringHandle handle)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = reader.GetString(handle);
+            names.Add(name);
+            foreach (var part in name.Split('.', StringSplitOptions.RemoveEmptyEntries))
+                names.Add(part);
+            var arity = name.IndexOf('`');
+            if (arity > 0) names.Add(name[..arity]);
+        }
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var type = reader.GetTypeDefinition(handle);
+            Add(type.Name);
+            Add(type.Namespace);
+        }
+        foreach (var handle in reader.ExportedTypes)
+        {
+            var type = reader.GetExportedType(handle);
+            Add(type.Name);
+            Add(type.Namespace);
+        }
+        foreach (var handle in reader.MethodDefinitions) Add(reader.GetMethodDefinition(handle).Name);
+        foreach (var handle in reader.FieldDefinitions) Add(reader.GetFieldDefinition(handle).Name);
+        foreach (var handle in reader.PropertyDefinitions) Add(reader.GetPropertyDefinition(handle).Name);
+        foreach (var handle in reader.EventDefinitions) Add(reader.GetEventDefinition(handle).Name);
+        var frozen = names.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        cancellationToken.ThrowIfCancellationRequested();
+        return frozen;
     }
 }
 
@@ -170,7 +282,7 @@ internal readonly record struct ResolveScanOutcome(
 
         if (RuledOut > 0)
         {
-            parts.Add($"{RuledOut} ruled out by a source-declaration name check");
+            parts.Add($"{RuledOut} ruled out by source and metadata name checks");
         }
 
         if (UnscannedNames.Count > 0)

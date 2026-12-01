@@ -115,6 +115,6 @@ ADR-0001/0002 原稿均未处理一个产品级阻断问题：**加载 ~150 项�
 
 **受预算约束但超预算返回错误（不分页）：**
 
-- `symbol_resolve` 受同一预算约束，但超预算返回 `SoftBudgetExceeded` 错误而不是部分页 + `nextCursor`。
+- `symbol_resolve` 的限定项目和全局查询、冷热编译及跨语言回退共享一次单项目编译预算；超预算返回 `SoftBudgetExceeded` 错误而不是部分页 + `nextCursor`。
 
 为这些工具补上游标式预算是未来工作，不在本修订范围。
