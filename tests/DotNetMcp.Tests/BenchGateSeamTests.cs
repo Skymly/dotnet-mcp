@@ -1,9 +1,73 @@
 using DotNetMcp.Bench;
+using DotNetMcp.Server;
+using ModelContextProtocol.Protocol;
 
 namespace DotNetMcp.Tests;
 
 public class BenchGateSeamTests
 {
+    [Fact]
+    public async Task invalid_generator_call_fails_required_scenario_even_during_warmup()
+    {
+        var runner = CreateRunner();
+        await using var host = new McpBenchHost([Path.GetTempPath()]);
+        var workspace = new WorkspaceCase { Name = "Sample", Path = "Sample.slnx", Host = host };
+        await runner.MeasureToolAsync(workspace, "missing-identity", "project_list_generated_sources",
+            "project", BudgetClass.SingleProject, new Dictionary<string, object?> { ["projectId"] = "x" });
+        var row = Assert.Single(runner.Report.Scenarios);
+        Assert.False(string.IsNullOrWhiteSpace(row.Error));
+        Assert.Equal("fail", row.BudgetStatus);
+        Assert.Equal(0, row.Iterations);
+        runner.EvaluateGates();
+        Assert.Equal(1, runner.ExitCode());
+    }
+
+    [Fact]
+    public void generator_cardinality_is_the_number_of_rows_in_the_generators_array()
+    {
+        var observation = ToolObservation.From(new CallToolResult
+        {
+            Content = [new TextContentBlock { Text = """{"generators":[{"assemblyName":"A","typeFullName":"A.G"},{"assemblyName":"B","typeFullName":"B.G"}]}""" }]
+        });
+        Assert.Equal(2, observation.ResultCount);
+    }
+
+    [Fact]
+    public async Task measured_generator_count_matches_protocol_and_a_parallel_error_is_not_hidden_by_last_success()
+    {
+        var root = Directory.CreateTempSubdirectory("dnmcp-bench-gate-");
+        try
+        {
+            var fixture = Path.Combine(root.FullName, "SampleFilter");
+            FixturePaths.CopySource(Path.Combine(FixturePaths.Root, "SampleFilter"), fixture);
+            await using var host = new McpBenchHost([root.FullName]);
+            var runner = CreateRunner();
+            var workspace = await runner.OpenWorkspaceAsync(host, "Sample", Path.Combine(fixture, "Sample.slnx"));
+            Assert.NotNull(workspace);
+            var projectId = Assert.Single(workspace.Projects, p => p.Name == "LibA").ProjectId;
+            var args = new Dictionary<string, object?> { ["projectId"] = projectId };
+            var response = await host.CallAsync("project_list_generators", args);
+            Assert.False(response.IsError is true, McpBenchHost.TextOf(response));
+            var generators = McpBenchHost.Deserialize<ProjectListGeneratorsResultDto>(response).Generators;
+            Assert.NotEmpty(generators);
+            await runner.MeasureToolAsync(workspace, "list", "project_list_generators", "project", BudgetClass.SingleProject, args);
+            var list = Assert.Single(runner.Report.Scenarios, s => s.Id == "list");
+            Assert.Null(list.Error);
+            Assert.Equal(generators.Count, list.ResultCount);
+            await runner.MeasureParallelAsync(workspace, "parallel", "project_list_generators", "project",
+                BudgetClass.SingleProject, i => i == 0 ? new Dictionary<string, object?>() : args, parallelism: 2);
+            var parallel = Assert.Single(runner.Report.Scenarios, s => s.Id == "parallel");
+            Assert.Equal("fail", parallel.BudgetStatus);
+            Assert.False(string.IsNullOrWhiteSpace(parallel.Error));
+            runner.EvaluateGates();
+            Assert.Equal(1, runner.ExitCode());
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void empty_scenario_set_fails_every_gate()
     {
