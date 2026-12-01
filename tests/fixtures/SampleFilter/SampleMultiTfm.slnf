@@ -3,7 +3,7 @@
   // Both TFMs load on the first entry sharing one FilePath; the second entry must
   // be skipped by that FilePath, not opened once per TFM again.
   "solution": {
-    "path": "Sample.slnx",
+    "path": "MultiFilter.slnx",
     "projects": [
       "../MultiTfm/MultiTfm.csproj",
       "../MultiTfm/MultiTfm.csproj"

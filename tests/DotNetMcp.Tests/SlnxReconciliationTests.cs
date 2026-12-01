@@ -11,10 +11,10 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class SlnxReconciliationTests
 {
-    private static string FixtureDir => Path.Combine(
-        MsBuildWorkspaceIntegrationTests.FixturesRoot, "NestedFolders");
+    private static string FixtureDir => MsBuildWorkspaceIntegrationTests.IsolatedFixtureRoot("NestedFolders");
 
     private static string NestedSlnx => Path.Combine(FixtureDir, "Nested.slnx");
+    private static string LegacyNestedSlnx => Path.Combine(FixtureDir, "LegacyNested.slnx");
     private static string UnloadableSlnx => Path.Combine(FixtureDir, "Unloadable.slnx");
 
     [Fact]
@@ -32,6 +32,16 @@ public class SlnxReconciliationTests
             p is not null && p.EndsWith("Outer.csproj", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(projectPaths, p =>
             p is not null && p.EndsWith("Inner.csproj", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task slnx_legacy_nested_folder_projects_are_reconciled()
+    {
+        await using var loaded = await new MsBuildSolutionLoader(
+            TrustedRoots.Create([FixtureDir])).OpenAsync(LegacyNestedSlnx);
+        var paths = loaded.Solution.Projects.Select(project => project.FilePath).ToArray();
+        Assert.Equal(3, paths.Length);
+        Assert.Contains(paths, path => path is not null && path.EndsWith("Inner.csproj", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
