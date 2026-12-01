@@ -1,16 +1,15 @@
 using DotNetMcp.Core;
+using FSharp.Compiler.CodeAnalysis;
+using FSharp.Compiler.EditorServices;
+using FSharp.Compiler.Syntax;
+using FSharp.Compiler.Text;
+using Microsoft.FSharp.Control;
+using FcsRange = FSharp.Compiler.Text.Range;
 
 namespace DotNetMcp.FSharp;
 
 /// <summary>
-/// symbol_source for F#: verbatim declaration text from the epoch
-/// FSharpWorkspaceSnapshot — never the Roslyn side of the session. FCS
-/// DeclarationLocation covers only the symbol identifier, so the span is
-/// expanded over the text:
-/// upward over contiguous /// doc lines and [&lt; attribute lines, downward by
-/// the offside rule (the declaration ends before the next non-blank line
-/// indented at or under the declaration head). Text stays verbatim — no
-/// re-indent, no normalization.
+/// symbol_source for F#: verbatim declaration text from the epoch snapshot.
 /// </summary>
 public sealed partial class FSharpSymbolQueryService
 {
@@ -20,6 +19,7 @@ public sealed partial class FSharpSymbolQueryService
         int maxChars,
         CancellationToken cancellationToken = default)
     {
+        using var epochHold = EnterRequest(session.FSharpSnapshot.Epoch);
         var (item, error) = await TryResolveHandleAsync(session, handle, cancellationToken)
             .ConfigureAwait(false);
         if (error is not null)
@@ -27,23 +27,47 @@ public sealed partial class FSharpSymbolQueryService
             return (null, error);
         }
 
+        var project = session.FSharpSnapshot.FindProject(item!.ProjectId);
         var slices = new List<SymbolSourceSlice>();
+        var incomplete = false;
         foreach (var location in item!.Locations)
         {
-            if (!string.Equals(location.DeclarationAvailability, DeclarationAvailability.InSource, StringComparison.Ordinal) ||
-                location.Start is not { } start ||
+            if (!string.Equals(location.DeclarationAvailability, DeclarationAvailability.InSource, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (location.Start is not { } start ||
                 location.Length is not { } ||
                 string.IsNullOrWhiteSpace(location.FilePath))
             {
+                incomplete = true;
                 continue;
             }
 
-            if (!TryGetSnapshot(session.FSharpSnapshot.Epoch, location.FilePath, out var path, out var text))
+            if (project is null)
             {
+                incomplete = true;
                 continue;
             }
 
-            var (declStart, declEnd) = ExpandFSharpDeclaration(text, start);
+            var document = project.Documents.FirstOrDefault(d => SameIdentityPath(d.Path, location.FilePath));
+            if (document is null)
+            {
+                incomplete = true;
+                continue;
+            }
+            var path = document.Path;
+            var text = document.Text;
+            var parsed = await ParseSnapshotFileAsync(session.FSharpSnapshot, project, path, text, cancellationToken)
+                .ConfigureAwait(false);
+            var bounds = DeclarationBounds(parsed, item, text, start);
+            if (bounds is null)
+            {
+                incomplete = true;
+                continue;
+            }
+            var (declStart, declEnd) = bounds.Value;
             slices.Add(new SymbolSourceSlice(
                 SymbolOrigin.Handwritten,
                 Generator: null,
@@ -53,11 +77,11 @@ public sealed partial class FSharpSymbolQueryService
                 text));
         }
 
-        if (slices.Count == 0)
+        if (slices.Count == 0 || incomplete)
         {
             return (null, new SourceUnavailableError(
-                $"Symbol '{item!.SignatureQualifiedName}' has no source declarations in the F# snapshot.",
-                "symbol_source only returns text for source-defined symbols; metadata-only symbols have no declaration text."));
+                $"Complete source declarations for '{item!.SignatureQualifiedName}' are unavailable in the F# snapshot.",
+                "symbol_source requires source-defined symbols with complete parsed declarations in the current snapshot."));
         }
 
         var ordered = slices
@@ -67,20 +91,54 @@ public sealed partial class FSharpSymbolQueryService
         return (SymbolSourceText.Slice(ordered, maxChars, isTypeSymbol: item!.IsContainer), null);
     }
 
-    /// <summary>
-    /// Expand an identifier offset to the enclosing declaration: upward over
-    /// contiguous /// and [&lt; lines, then downward while lines stay deeper
-    /// indented than the declaration head (blank lines are absorbed but never
-    /// trail). Returns [start, end) offsets into <paramref name="text"/> —
-    /// start at the first character of the earliest attached line, end at the
-    /// last content character of the last declaration line.
-    /// </summary>
-    private static (int Start, int End) ExpandFSharpDeclaration(string text, int idStart)
+    private async Task<FSharpParseFileResults> ParseSnapshotFileAsync(
+        FSharpWorkspaceSnapshot snapshot, FSharpProjectSnapshot project, string path, string text,
+        CancellationToken cancellationToken)
     {
+        var options = _checker.GetParsingOptionsFromProjectOptions(OptionsFor(snapshot, project, snapshot.Epoch)).Item1;
+        return await FSharpAsync.StartAsTask(
+            _checker.ParseFile(path, SourceText.ofString(text), options, null, null),
+            taskCreationOptions: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private static (int Start, int End)? DeclarationBounds(
+        FSharpParseFileResults parsed, FSharpCatalogItem item, string text, int idStart)
+    {
+        if (parsed.ParseHadErrors) return null;
         var lineStarts = LineStarts(text);
         var startLine = LineIndexOf(lineStarts, idStart);
+        var candidates = parsed.GetNavigationItems().Declarations
+            .SelectMany(declaration => new[] { declaration.Declaration }.Concat(declaration.Nested))
+            .Where(declaration => NavigationNameMatches(declaration, item.DisplayName))
+            .Select(declaration => declaration.Range)
+            .Select(range => RangeOffsets(range, lineStarts, text.Length))
+            .Where(range => range is not null && range.Value.Start <= idStart && range.Value.End > idStart)
+            .Select(range => range!.Value)
+            .OrderBy(range => range.End - range.Start)
+            .ToList();
+        (int Start, int End)? chosen = candidates.Count > 0 ? candidates[0] : null;
+        if (chosen is null)
+        {
+            var position = PositionModule.mkPos(startLine + 1, idStart - lineStarts[startLine]);
+            var found = ParsedInputModule.tryNode(position, parsed.ParseTree);
+            if (found is not null)
+            {
+                var nodes = new[] { found.Value.Item1 }.Concat(found.Value.Item2);
+                chosen = nodes
+                    .Where(node => node.IsSynBinding || node.IsSynMemberDefn || node.IsSynTypeDefn ||
+                        node.IsSynModuleOrNamespace || node.IsSynValSig || node.IsSynMemberSig)
+                    .Select(node => RangeOffsets(
+                        node is SyntaxNode.SynBinding binding ? binding.Item.RangeOfBindingWithRhs : node.Range,
+                        lineStarts, text.Length))
+                    .Where(range => range is not null && range.Value.Start <= idStart && range.Value.End > idStart)
+                    .Select(range => range!.Value)
+                    .OrderBy(range => range.End - range.Start)
+                    .Cast<(int Start, int End)?>()
+                    .FirstOrDefault();
+            }
+        }
+        if (chosen is null) return null;
 
-        // Upward: attach contiguous /// doc-comment and [< attribute lines.
         var firstLine = startLine;
         while (firstLine > 0)
         {
@@ -96,31 +154,21 @@ public sealed partial class FSharpSymbolQueryService
             }
         }
 
-        // Downward: the offside rule. The declaration head sits on the
-        // identifier's line; deeper-indented content belongs to it.
-        var declIndent = IndentOf(text, lineStarts[startLine]);
-        var lastLine = startLine;
-        for (var i = startLine + 1; i < lineStarts.Count; i++)
-        {
-            var raw = LineContent(text, lineStarts[i]);
-            if (raw.IsWhiteSpace())
-            {
-                continue;
-            }
-
-            if (IndentOf(text, lineStarts[i]) > declIndent)
-            {
-                lastLine = i;
-            }
-            else
-            {
-                break;
-            }
-        }
-
         var start = lineStarts[firstLine] + IndentOf(text, lineStarts[firstLine]);
-        var end = ContentEnd(text, lineStarts[lastLine]);
-        return (start, end);
+        return (Math.Min(start, chosen.Value.Start), chosen.Value.End);
+    }
+
+    private static bool NavigationNameMatches(NavigationItem item, string name) =>
+        string.Equals(item.LogicalName, name, StringComparison.Ordinal) ||
+        item.LogicalName.EndsWith("." + name, StringComparison.Ordinal);
+
+    private static (int Start, int End)? RangeOffsets(FcsRange range, IReadOnlyList<int> lines, int length)
+    {
+        if (range.StartLine < 1 || range.StartLine > lines.Count ||
+            range.EndLine < 1 || range.EndLine > lines.Count) return null;
+        var start = lines[range.StartLine - 1] + range.StartColumn;
+        var end = lines[range.EndLine - 1] + range.EndColumn;
+        return start >= 0 && end >= start && end <= length ? (start, end) : null;
     }
 
     private static IReadOnlyList<int> LineStarts(string text)

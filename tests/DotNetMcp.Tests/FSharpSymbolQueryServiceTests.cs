@@ -464,8 +464,105 @@ public class FSharpSymbolQueryServiceTests
         Assert.Null(intCallerError);
         var (strCallers, strCallerError) = await adapter.FindCallersAsync(session, strPing.Handle);
         Assert.Null(strCallerError);
+        Assert.Contains(intCallers!.Items, c => c.CallerSummary.DisplayName == "UseInt" &&
+            c.Start is int s && s >= intCall && s < intCall + "this.Ping(1)".Length);
+        Assert.Contains(strCallers!.Items, c => c.CallerSummary.DisplayName == "UseStr" &&
+            c.Start is int s && s >= strCall && s < strCall + "this.Ping(\"x\")".Length);
         Assert.DoesNotContain(intCallers!.Items, c => c.CallerSummary.DisplayName == "UseStr");
         Assert.DoesNotContain(strCallers!.Items, c => c.CallerSummary.DisplayName == "UseInt");
+    }
+
+    [Fact]
+    public async Task find_callers_preserves_valid_calls_and_discloses_unrelated_parse_errors()
+    {
+        const string source = """
+            module FsLib.Widget
+
+            let target n = n + 1
+            let caller n = target n + target n
+            let broken = (
+            """;
+        using var session = Session(new FSharpWorkspaceSnapshot(1,
+            [SnapshotProject(FsProjectId, "FsLib", WidgetPath, source)]));
+        var adapter = Adapter();
+        var (target, resolveError) = await adapter.ResolveByNameAsync(session, "target");
+        Assert.Null(resolveError);
+        var (page, error) = await adapter.FindCallersAsync(session, target!.Handle);
+        Assert.Null(error);
+        var caller = await adapter.ResolveByNameAsync(session, "caller");
+        Assert.Null(caller.Error);
+        Assert.Equal(2, page!.Items.Count);
+        Assert.All(page.Items, item => Assert.Equal(caller.Success!.Handle, item.CallerHandle));
+        Assert.Contains("incomplete", page.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Page complete", page.Message, StringComparison.Ordinal);
+        Assert.Contains("Widget.fs", page.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task find_callers_uses_each_definition_range_and_ignores_top_level_calls()
+    {
+        var declarations = string.Join("\n", Enumerable.Range(0, 50)
+            .Select(i => $"let caller{i} n = target n + target n"));
+        var source = "module FsLib.Widget\nlet target n = n + 1\nlet previous n = n - 1\n" +
+            "do target 1 |> ignore\n" + declarations;
+        using var session = Session(new FSharpWorkspaceSnapshot(1,
+            [SnapshotProject(FsProjectId, "FsLib", WidgetPath, source)]));
+        var adapter = Adapter();
+        var (target, resolveError) = await adapter.ResolveByNameAsync(session, "target");
+        Assert.Null(resolveError);
+        var (page, error) = await adapter.FindCallersAsync(session, target!.Handle, limit: 100);
+        Assert.Null(error);
+        Assert.Equal(100, page!.Items.Count);
+        Assert.False(page.Truncated);
+        Assert.DoesNotContain(page.Items, item => item.CallerSummary.DisplayName == "previous");
+        foreach (var i in Enumerable.Range(0, 50))
+            Assert.Equal(2, page.Items.Count(item => item.CallerSummary.DisplayName == $"caller{i}"));
+    }
+
+    [Fact]
+    public async Task find_callers_discloses_parse_errors_in_files_without_checked_uses()
+    {
+        const string healthy = """
+            module FsLib.Widget
+            let target n = n + 1
+            let caller n = target n
+            """;
+        const string broken = """
+            module FsLib.Uses
+            let unfinished = (
+            """;
+        var project = new FSharpProjectSnapshot(FsProjectId, "FsLib", Path.ChangeExtension(WidgetPath, ".fsproj"),
+            [new FSharpDocumentSnapshot(WidgetPath, healthy), new FSharpDocumentSnapshot(UsesPath, broken)]);
+        using var session = Session(new FSharpWorkspaceSnapshot(1, [project]));
+        var adapter = Adapter();
+        var (target, resolveError) = await adapter.ResolveByNameAsync(session, "target");
+        Assert.Null(resolveError);
+        var (page, error) = await adapter.FindCallersAsync(session, target!.Handle);
+        Assert.Null(error);
+        Assert.Equal("caller", Assert.Single(page!.Items).CallerSummary.DisplayName);
+        Assert.Contains("incomplete", page.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Uses.fs", page.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Page complete", page.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task find_callers_does_not_mark_type_errors_as_parse_gaps()
+    {
+        const string source = """
+            module FsLib.Widget
+            let target n = n + 1
+            let caller n = target n
+            let unrelated: int = "not an integer"
+            """;
+        using var session = Session(new FSharpWorkspaceSnapshot(1,
+            [SnapshotProject(FsProjectId, "FsLib", WidgetPath, source)]));
+        var adapter = Adapter();
+        var (target, resolveError) = await adapter.ResolveByNameAsync(session, "target");
+        Assert.Null(resolveError);
+        var (page, error) = await adapter.FindCallersAsync(session, target!.Handle);
+        Assert.Null(error);
+        Assert.Equal("caller", Assert.Single(page!.Items).CallerSummary.DisplayName);
+        Assert.DoesNotContain("incomplete", page.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

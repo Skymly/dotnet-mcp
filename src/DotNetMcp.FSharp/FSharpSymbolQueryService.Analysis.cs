@@ -44,8 +44,8 @@ public sealed partial class FSharpSymbolQueryService
             budget,
             "symbol_find_references",
             entireSolution ? "refs-entire" : "refs-closure",
-            (scannedCheck, catalog, scanned) => ReferenceHits(
-                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot),
+            (scannedCheck, catalog, scanned, _) => Task.FromResult<IReadOnlyList<ReferenceLocationItem>>(ReferenceHits(
+                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot)),
             "No references were found.",
             cancellationToken).ConfigureAwait(false);
     }
@@ -356,7 +356,9 @@ public sealed partial class FSharpSymbolQueryService
             ? _softBudgets.FindRefsEntireSolution
             : _softBudgets.FindRefsScoped);
 
-        return await ScanProjectsAsync<CallerLocationItem>(
+        var incompleteFiles = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var (page, scanError) = await ScanProjectsAsync<CallerLocationItem>(
             session,
             handle,
             project!,
@@ -366,61 +368,188 @@ public sealed partial class FSharpSymbolQueryService
             budget,
             "symbol_find_callers",
             entireSolution ? "callers-entire" : "callers-closure",
-            (scannedCheck, catalog, scanned) => CallerHits(
-                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot),
+            (scannedCheck, catalog, scanned, ct) => CallerHitsAsync(
+                scannedCheck, catalog, scanned, item!, session.FSharpSnapshot, incompleteFiles, ct),
             "No callers were found.",
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            () => incompleteFiles.Count == 0).ConfigureAwait(false);
+        if (page is not null && incompleteFiles.Count > 0)
+        {
+            var names = string.Join(", ", incompleteFiles.Take(5));
+            if (incompleteFiles.Count > 5) names += $", and {incompleteFiles.Count - 5} more";
+            var message = page.Message
+                .Replace("Page complete.", "Caller page returned.", StringComparison.Ordinal)
+                .Replace("No callers were found.", "No reliably attributed callers were found.", StringComparison.Ordinal);
+            page = page with { Message = message + $" Caller attribution incomplete in: {names}." };
+        }
+        return (page, scanError);
     }
 
-    private List<CallerLocationItem> CallerHits(
+    private async Task<IReadOnlyList<CallerLocationItem>> CallerHitsAsync(
         FSharpCheckProjectResults check,
         IReadOnlyList<FSharpCatalogItem> items,
         FSharpProjectSnapshot scanned,
         FSharpCatalogItem item,
-        FSharpWorkspaceSnapshot snapshot)
+        FSharpWorkspaceSnapshot snapshot,
+        ISet<string> incompleteFiles,
+        CancellationToken cancellationToken)
     {
         var catalog = FlattenCatalog(items).ToList();
-        var uses = check.GetAllUsesOfAllSymbols(null).ToList();
-        // Only definitions that bind to this project's own catalog can be callers —
-        // filtering before FindEnclosingDefinition keeps a parameter or local def-use
-        // from intercepting the enclosing member and dropping the caller (S10 finding).
-        var definitions = uses
-            .Where(u => u.IsFromDefinition)
-            .Where(u => catalog.Any(c => SameSymbol(u.Symbol, c)))
-            .ToList();
-        var hits = new List<CallerLocationItem>();
+        foreach (var diagnostic in check.Diagnostics)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (diagnostic.Severity.IsError &&
+                string.Equals(diagnostic.Subcategory, "parse", StringComparison.OrdinalIgnoreCase))
+                incompleteFiles.Add(string.IsNullOrWhiteSpace(diagnostic.FileName) ? scanned.Name : diagnostic.FileName);
+        }
+        var uses = check.GetAllUsesOfAllSymbols(cancellationToken).ToList();
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var matchingByFile = new Dictionary<string, List<FSharpSymbolUse>>(comparer);
         foreach (var use in uses)
         {
-            if (use.IsFromDefinition || !SameSymbolUse(use.Symbol, item, scanned, catalog, snapshot))
+            cancellationToken.ThrowIfCancellationRequested();
+            if (use.IsFromDefinition || !SameSymbolUse(use.Symbol, item, scanned, catalog, snapshot)) continue;
+            var path = CallerPathKey(use.FileName);
+            if (!matchingByFile.TryGetValue(path, out var fileUses))
+                matchingByFile[path] = fileUses = [];
+            fileUses.Add(use);
+        }
+        if (matchingByFile.Count == 0) return [];
+        var definitionsByFile = matchingByFile.Keys
+            .ToDictionary(path => path, _ => new List<FSharpSymbolUse>(), comparer);
+        foreach (var use in uses)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (use.IsFromDefinition && use.Symbol is FSharpMemberOrFunctionOrValue &&
+                definitionsByFile.TryGetValue(CallerPathKey(use.FileName), out var definitions))
+                definitions.Add(use);
+        }
+        var hits = new List<CallerLocationItem>();
+        var summaries = new Dictionary<FSharpCatalogItem, SymbolResolveSuccess>();
+        foreach (var (filePath, fileUses) in matchingByFile)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var document = scanned.Documents.FirstOrDefault(d => SameIdentityPath(d.Path, filePath));
+            if (document is null)
             {
+                incompleteFiles.Add(filePath);
                 continue;
             }
 
-            var enclosing = FindEnclosingDefinition(definitions, use, item);
-            var callerItem = enclosing is null ? null : MatchCatalog(catalog, enclosing.Symbol);
-            if (callerItem is null)
+            var text = document.Text;
+            var lines = LineStarts(text);
+            var parsed = await ParseSnapshotFileAsync(snapshot, scanned, document.Path, text, cancellationToken)
+                .ConfigureAwait(false);
+            if (parsed.ParseHadErrors) incompleteFiles.Add(document.Path);
+            var diagnostics = parsed.Diagnostics.Where(d => d.Severity.IsError)
+                .Select(d => RangeOffsets(d.Range, lines, text.Length)).ToArray();
+            var navigation = parsed.GetNavigationItems().Declarations
+                .SelectMany(d => new[] { d.Declaration }.Concat(d.Nested))
+                .Where(d => d.Kind.IsMethod || d.Kind.IsProperty || d.Kind.IsField || d.Kind.IsOther)
+                .ToLookup(d => CallerNameKey(d.LogicalName), StringComparer.Ordinal);
+            var intervals = new List<CallerInterval>();
+            if (definitionsByFile.TryGetValue(filePath, out var definitions))
             {
-                continue;
+                foreach (var definition in definitions)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var candidate = MatchCatalog(catalog, definition.Symbol);
+                    var identifier = RangeOffsets(definition.Range, lines, text.Length);
+                    if (candidate is null || identifier is null) continue;
+                    (int Start, int End)? bounds = null;
+                    foreach (var declaration in navigation[CallerNameKey(candidate.DisplayName)])
+                    {
+                        if (!NavigationNameMatches(declaration, candidate.DisplayName)) continue;
+                        var range = RangeOffsets(declaration.Range, lines, text.Length);
+                        if (range is null || range.Value.Start > identifier.Value.Start ||
+                            range.Value.End <= identifier.Value.Start) continue;
+                        if (bounds is null || range.Value.End - range.Value.Start < bounds.Value.End - bounds.Value.Start)
+                            bounds = range;
+                    }
+                    if (bounds is null)
+                    {
+                        var position = global::FSharp.Compiler.Text.PositionModule.mkPos(
+                            definition.Range.StartLine, definition.Range.StartColumn);
+                        var found = ParsedInputModule.tryNode(position, parsed.ParseTree);
+                        if (found is not null)
+                        {
+                            foreach (var node in new[] { found.Value.Item1 }.Concat(found.Value.Item2))
+                            {
+                                if (node is not SyntaxNode.SynBinding binding) continue;
+                                var head = RangeOffsets(binding.Item.RangeOfHeadPattern, lines, text.Length);
+                                var range = RangeOffsets(binding.Item.RangeOfBindingWithRhs, lines, text.Length);
+                                if (head is null || range is null || head.Value.Start > identifier.Value.Start ||
+                                    head.Value.End <= identifier.Value.Start) continue;
+                                if (bounds is null || range.Value.End - range.Value.Start < bounds.Value.End - bounds.Value.Start)
+                                    bounds = range;
+                            }
+                        }
+                    }
+                    if (bounds is null || (parsed.ParseHadErrors && diagnostics.Length == 0) ||
+                        diagnostics.Any(d => d is null ||
+                        (d.Value.Start < bounds.Value.End && d.Value.End >= bounds.Value.Start))) continue;
+                    intervals.Add(new CallerInterval(bounds.Value.Start, bounds.Value.End, candidate));
+                }
             }
-
-            var success = ToSuccess(callerItem);
-            var loc = ToLocation(snapshot.Epoch, use.FileName, use.Range, use.Symbol);
-            hits.Add(new CallerLocationItem(
-                loc.DeclarationAvailability,
-                loc.Origin,
-                loc.FilePath,
-                loc.Start,
-                loc.Length,
-                loc.Line,
-                loc.Column,
-                loc.EndLine,
-                loc.EndColumn,
-                scanned.ProjectId,
-                success.Handle,
-                success.Summary));
+            intervals.Sort((a, b) => a.Start.CompareTo(b.Start));
+            var maxEnds = new int[intervals.Count];
+            for (var i = 0; i < intervals.Count; i++)
+                maxEnds[i] = i == 0 ? intervals[i].End : Math.Max(maxEnds[i - 1], intervals[i].End);
+            foreach (var use in fileUses)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var callRange = RangeOffsets(use.Range, lines, text.Length);
+                if (callRange is null)
+                {
+                    incompleteFiles.Add(document.Path);
+                    continue;
+                }
+                var lo = 0;
+                var hi = intervals.Count;
+                while (lo < hi)
+                {
+                    var mid = lo + (hi - lo) / 2;
+                    if (intervals[mid].Start <= callRange.Value.Start) lo = mid + 1;
+                    else hi = mid;
+                }
+                CallerInterval? caller = null;
+                for (var i = lo - 1; i >= 0 && maxEnds[i] >= callRange.Value.End; i--)
+                {
+                    var candidate = intervals[i];
+                    if (candidate.End >= callRange.Value.End &&
+                        (caller is null || candidate.End - candidate.Start < caller.End - caller.Start))
+                        caller = candidate;
+                }
+                if (caller is null) continue;
+                if (!summaries.TryGetValue(caller.Item, out var success))
+                    summaries[caller.Item] = success = ToSuccess(caller.Item);
+                var loc = ToUseSpan(text, use.Range, use.Symbol,
+                    callRange.Value.Start, callRange.Value.End - callRange.Value.Start);
+                hits.Add(new CallerLocationItem(
+                    DeclarationAvailability.InSource, SymbolOrigin.Handwritten, document.Path,
+                    loc.Start, loc.Length, loc.Line, loc.Column, loc.EndLine, loc.EndColumn,
+                    scanned.ProjectId, success.Handle, success.Summary));
+            }
         }
 
         return hits;
+    }
+
+    private sealed record CallerInterval(int Start, int End, FSharpCatalogItem Item);
+
+    private static string CallerNameKey(string name)
+    {
+        var dot = name.LastIndexOf('.');
+        return dot < 0 ? name : name[(dot + 1)..];
+    }
+
+    private static string CallerPathKey(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
     }
 
     private async Task<(FSharpCatalogItem? Item, FSharpProjectSnapshot? Project, FSharpCheckProjectResults? Check, SymbolQueryError? Error)>
@@ -554,34 +683,6 @@ public sealed partial class FSharpSymbolQueryService
             location.FilePath is not null && SameIdentityPath(location.FilePath, declaredFile));
     }
 
-    private static FSharpSymbolUse? FindEnclosingDefinition(
-        IReadOnlyList<FSharpSymbolUse> definitions,
-        FSharpSymbolUse call,
-        FSharpCatalogItem callee)
-    {
-        FSharpSymbolUse? best = null;
-        foreach (var definition in definitions)
-        {
-            if (SameSymbol(definition.Symbol, callee) ||
-                !string.Equals(definition.FileName, call.FileName, StringComparison.OrdinalIgnoreCase) ||
-                !RangeStartsOnOrBefore(definition.Range, call.Range))
-            {
-                continue;
-            }
-
-            if (best is null || RangeStartsOnOrBefore(best.Range, definition.Range))
-            {
-                best = definition;
-            }
-        }
-
-        return best;
-    }
-
-    private static bool RangeStartsOnOrBefore(FcsRange left, FcsRange right) =>
-        left.StartLine < right.StartLine ||
-        (left.StartLine == right.StartLine && left.StartColumn <= right.StartColumn);
-
     private static FSharpCatalogItem? MatchCatalog(IReadOnlyList<FSharpCatalogItem> catalog, FSharpSymbol symbol)
     {
         var hits = catalog.Where(item => SameSymbol(symbol, item)).ToList();
@@ -661,6 +762,12 @@ public sealed partial class FSharpSymbolQueryService
         string text, FcsRange range, FSharpSymbol? symbol)
     {
         var (start, length) = ToSpan(text, range);
+        return ToUseSpan(text, range, symbol, start, length);
+    }
+
+    private static (int Start, int Length, int Line, int Column, int EndLine, int EndColumn) ToUseSpan(
+        string text, FcsRange range, FSharpSymbol? symbol, int start, int length)
+    {
         var normalized = symbol is null ? null : NormalizeAccessor(symbol);
         if (range.StartLine == range.EndLine &&
             normalized is FSharpMemberOrFunctionOrValue or FSharpField or FSharpUnionCase)
@@ -720,9 +827,11 @@ public sealed partial class FSharpSymbolQueryService
         TimeSpan budget,
         string tool,
         string scopeKey,
-        Func<FSharpCheckProjectResults, IReadOnlyList<FSharpCatalogItem>, FSharpProjectSnapshot, IReadOnlyList<T>> collect,
+        Func<FSharpCheckProjectResults, IReadOnlyList<FSharpCatalogItem>, FSharpProjectSnapshot, CancellationToken,
+            Task<IReadOnlyList<T>>> collect,
         string emptyMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<bool>? canCache = null)
     {
         if (!SoftBudgetPage.TryReadFindRefs(
                 cursor,
@@ -777,12 +886,12 @@ public sealed partial class FSharpSymbolQueryService
                     .ConfigureAwait(false);
                 filled[index] = scannedCheck is null
                     ? []
-                    : collect(scannedCheck, items, scanned);
+                    : await collect(scannedCheck, items, scanned, cancellationToken).ConfigureAwait(false);
             }
 
             scannedThrough = index;
             byProject = filled;
-            if (!truncatedByBudget && stage == 0 && locOffset == 0)
+            if (!truncatedByBudget && stage == 0 && locOffset == 0 && (canCache is null || canCache()))
             {
                 cache?.FindHits.SetByDocument(session.Epoch, handle, scopeKey, byProject);
             }

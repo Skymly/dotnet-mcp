@@ -716,11 +716,18 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             LanguageAdapters.FSharpLanguage,
             item.ProjectId,
             item.SignatureQualifiedName);
+        var accessibility = item.Symbol?.Accessibility;
+        var visibility = accessibility is null ? "NotApplicable"
+            : accessibility.IsPrivate ? "Private"
+            : accessibility.IsInternal ? "Internal"
+            : accessibility.IsProtected ? "Protected"
+            : accessibility.IsPublic ? "Public"
+            : "NotApplicable";
         var summary = new SymbolSummary(
             Kind: item.Kind,
             DisplayName: item.DisplayName,
             ContainingSymbol: item.ContainingSymbol,
-            Accessibility: "Public",
+            Accessibility: visibility,
             ProjectId: item.ProjectId,
             Language: LanguageAdapters.FSharpLanguage);
         return new SymbolResolveSuccess(handle.Format(), summary);
