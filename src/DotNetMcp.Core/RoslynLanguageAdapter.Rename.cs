@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
@@ -50,6 +51,15 @@ public sealed partial class RoslynLanguageAdapter
         if (resolveError is not null)
         {
             return (null, resolveError);
+        }
+
+        var fsharpDependents = await FSharpRenameDependentsAsync(session, project!, symbol!, cancellationToken)
+            .ConfigureAwait(false);
+        if (fsharpDependents.Count > 0)
+        {
+            return (null, new FSharpCrossProjectRenameUnsupportedError(
+                $"Symbol '{symbol!.Name}' may be visible to F# projects: {string.Join(", ", fsharpDependents)}; those uses cannot be renamed safely.",
+                "Rename only private symbols or symbols without F# dependents; cross-language rename is not supported."));
         }
 
         var (attribution, attrError) = await GetAttributionAsync(session, handle, cancellationToken)
@@ -148,6 +158,165 @@ public sealed partial class RoslynLanguageAdapter
             .ConfigureAwait(false);
 
         return (new RenamePreviewDraft(handle, newName, documents, invalidated, xaml.Mentions, mentions), null);
+    }
+
+    private static async Task<IReadOnlyList<string>> FSharpRenameDependentsAsync(
+        IWorkspaceSession session, Project project, ISymbol symbol, CancellationToken cancellationToken)
+    {
+        if (session.FSharpSnapshot.Projects.Count == 0)
+        {
+            return [];
+        }
+
+        for (ISymbol? current = symbol; current is not null; current = current.ContainingType)
+        {
+            if (current.DeclaredAccessibility == Accessibility.Private ||
+                current is INamedTypeSymbol { IsFileLocal: true })
+            {
+                return [];
+            }
+        }
+
+        var solution = session.Solution;
+        var graph = solution.GetProjectDependencyGraph();
+        var dependents = graph.GetProjectsThatTransitivelyDependOnThisProject(project.Id).ToHashSet();
+        var outputProjects = dependents.Append(project.Id)
+            .Select(solution.GetProject)
+            .Where(candidate => candidate is not null && candidate.Language != LanguageNames.FSharp)
+            .Select(candidate => candidate!)
+            .ToArray();
+        var outputProjectIds = outputProjects
+            .Select(candidate => candidate.Id.Id.ToString("D"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var outputNames = outputProjects
+            .SelectMany(candidate => new[] { candidate.Name, candidate.AssemblyName })
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var outputs = session.FSharpSnapshot.ProjectOutputs
+            .Where(candidate => outputProjectIds.Contains(candidate.ProjectId))
+            .SelectMany(candidate => candidate.Paths)
+            .Select(PositionPaths.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var outputProject in outputProjects)
+        {
+            if (!string.IsNullOrWhiteSpace(outputProject.OutputFilePath))
+            {
+                outputs.Add(PositionPaths.Key(outputProject.OutputFilePath));
+            }
+        }
+
+        var identities = new Dictionary<ProjectId, AssemblyIdentity>();
+        if (symbol.ContainingAssembly is { } containingAssembly)
+        {
+            identities[project.Id] = containingAssembly.Identity;
+        }
+        var names = new List<string>();
+        foreach (var fsharp in session.FSharpSnapshot.Projects)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var fsProject = solution.Projects.FirstOrDefault(candidate =>
+                string.Equals(candidate.Id.Id.ToString("D"), fsharp.ProjectId, StringComparison.OrdinalIgnoreCase));
+            var graphMatch = fsProject is not null && dependents.Contains(fsProject.Id);
+            var metadataMatch = fsProject is not null && fsProject.MetadataReferences
+                .OfType<PortableExecutableReference>()
+                .Where(reference => !string.IsNullOrWhiteSpace(reference.FilePath))
+                .Any(reference => outputs.Contains(PositionPaths.Key(reference.FilePath!)));
+            var missingMatch = fsharp.MissingDependencyOutputs.Any(name =>
+                outputNames.Contains(name) || outputProjectIds.Contains(name) || outputs.Contains(PositionPaths.Key(name)));
+            var identityMatch = false;
+            if (!graphMatch && !metadataMatch && !missingMatch && fsProject is not null)
+            {
+                foreach (var reference in fsProject.MetadataReferences.OfType<PortableExecutableReference>())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (reference.Properties.Kind != MetadataImageKind.Assembly)
+                    {
+                        continue;
+                    }
+                    var identity = ReferenceAssemblyIdentity(reference);
+                    if (identity is null)
+                    {
+                        identityMatch = true;
+                        break;
+                    }
+                    foreach (var outputProject in outputProjects)
+                    {
+                        if (!string.Equals(outputProject.AssemblyName ?? outputProject.Name,
+                            identity.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (!identities.TryGetValue(outputProject.Id, out var outputIdentity))
+                        {
+                            try
+                            {
+                                outputIdentity = (await session.GetCompilationAsync(outputProject.Id, cancellationToken)
+                                    .ConfigureAwait(false)).Assembly.Identity;
+                                identities[outputProject.Id] = outputIdentity;
+                            }
+                            catch (Exception ex) when (ex is InvalidOperationException or IOException or NotSupportedException or BadImageFormatException or UnauthorizedAccessException)
+                            {
+                                identityMatch = true;
+                                break;
+                            }
+                        }
+                        if (identity.Equals(outputIdentity))
+                        {
+                            identityMatch = true;
+                            break;
+                        }
+                    }
+                    if (identityMatch)
+                    {
+                        break;
+                    }
+                }
+            }
+            if (graphMatch || metadataMatch || missingMatch || identityMatch)
+            {
+                names.Add(fsharp.Name);
+            }
+        }
+        return names.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static AssemblyIdentity? ReferenceAssemblyIdentity(PortableExecutableReference reference)
+    {
+        try
+        {
+            if (reference.GetMetadata() is not AssemblyMetadata assembly)
+            {
+                return null;
+            }
+            var module = assembly.GetModules().FirstOrDefault();
+            if (module is null)
+            {
+                return null;
+            }
+            var reader = module.GetMetadataReader();
+            if (!reader.IsAssembly)
+            {
+                return null;
+            }
+            var definition = reader.GetAssemblyDefinition();
+            var key = definition.PublicKey.IsNil
+                ? ImmutableArray<byte>.Empty
+                : reader.GetBlobBytes(definition.PublicKey).ToImmutableArray();
+            return new AssemblyIdentity(
+                reader.GetString(definition.Name),
+                definition.Version,
+                reader.GetString(definition.Culture),
+                key,
+                hasPublicKey: (definition.Flags & AssemblyFlags.PublicKey) != 0,
+                isRetargetable: (definition.Flags & AssemblyFlags.Retargetable) != 0,
+                contentType: (definition.Flags & AssemblyFlags.WindowsRuntime) != 0
+                    ? AssemblyContentType.WindowsRuntime
+                    : AssemblyContentType.Default);
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or ArgumentException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private static bool IsValidIdentifier(string language, string newName)

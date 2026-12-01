@@ -22,7 +22,7 @@ Package id on NuGet: **`Skymly.DotNetMcp`** (CLI command: `dnmcp`). Requires .NE
 - Shell, process, HTTP, or package-download tools
 - WPF / WinUI XAML
 - F# source-generator attribution (`symbol_attribution` on an F# handle returns `GeneratorLanguageNotSupported`), generator queries, dynamic invocation queries, diagnostic fix, or code refactoring
-- Cross-language F# reads and writes — F# handles search the defining project plus its F# dependents (or every F# project with `entireSolution`), but C#/VB consumers are named, not searched, and a visible F# symbol with C#/VB dependents cannot be renamed
+- Cross-language F# reads and writes — F# handles search the defining project plus its F# dependents (or every F# project with `entireSolution`), but C#/VB consumers are named, not searched. Rename is refused for visible F# symbols with C#/VB dependents and for visible C#/VB symbols that may be used by F# projects, including matching output references and potentially owned assembly copies
 - Extract-method / change-signature UIs
 - Opening untrusted repositories safely — `workspace_open` **runs MSBuild evaluation and project analyzers/generators**
 

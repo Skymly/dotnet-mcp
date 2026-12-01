@@ -546,8 +546,9 @@ public sealed class SymbolTools
         "additional documents such as PublicAPI lists. Mentions are never written. A generated x:Name field is " +
         "renamed through its XAML value plus handwritten references; other SourceGenerator Origin is refused. " +
         "An F# preview covers the defining project plus " +
-        "its F# dependents; a visible F# symbol with C#/VB dependents is refused with " +
-        "FSharpCrossProjectRenameUnsupported. " +
+        "its F# dependents; visible F# symbols with C#/VB dependents and visible C#/VB symbols " +
+        "that may be used by F# projects are refused with FSharpCrossProjectRenameUnsupported, " +
+        "including potentially owned assembly copies. " +
         "There is no generic apply_edit / write / shell.")]
     public async Task<CallToolResult> SymbolPreviewRename(
         [Description("Handwritten C# / VB / F# SymbolHandle from symbol_resolve.")]
