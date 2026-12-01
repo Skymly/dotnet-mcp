@@ -105,22 +105,15 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 "Confirm the name/FQN, or pass projectId from workspace_list_projects, then call symbol_resolve again." + memberHint));
         }
 
-        // Deduplicate identical symbols within the same project (walk may hit twice).
-        matches = matches
-            .DistinctBy(m => (m.Project.Id.Id, SymbolKey(m.Symbol)))
-            .ToList();
-
-        // A referenced copy in another language/project is not a second definition.
-        if (matches.Count > 1)
+        for (var i = 0; i < matches.Count; i++)
         {
-            var sourceDefining = matches
-                .Where(m => m.Symbol.Locations.Any(static l => l.IsInSource))
-                .ToList();
-            if (sourceDefining.Count == 1)
-            {
-                matches = sourceDefining;
-            }
+            var (usageProject, candidate) = matches[i];
+            matches[i] = await SourceOwnerAsync(solution, usageProject, candidate, cancellationToken)
+                .ConfigureAwait(false);
         }
+        matches = matches
+            .DistinctBy(m => (m.Project.Id.Id, HandleSignature(m.Symbol)))
+            .ToList();
 
         if (matches.Count > 1)
         {
@@ -563,11 +556,44 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
     private static string SymbolKey(ISymbol symbol) =>
         symbol.ToDisplayString(SymbolDisplayFormats.SignatureQualified);
 
-    private static SymbolResolveSuccess ToSuccess(Project project, ISymbol symbol)
+    private static async Task<(Project Project, ISymbol Symbol)> SourceOwnerAsync(
+        Solution solution, Project usageProject, ISymbol candidate, CancellationToken cancellationToken)
+    {
+        var symbol = NormalizePositionSymbol(candidate);
+        var owner = ProjectForSymbol(solution, symbol, usageProject, cancellationToken);
+        if (owner.Id != usageProject.Id && owner.Language != usageProject.Language)
+        {
+            var source = await SymbolFinder.FindSourceDefinitionAsync(symbol, solution, cancellationToken)
+                .ConfigureAwait(false);
+            if (source is not null)
+            {
+                symbol = NormalizePositionSymbol(source);
+                owner = ProjectForSymbol(solution, symbol, owner, cancellationToken);
+            }
+        }
+        return (owner, symbol);
+    }
+
+    private static string HandleSignature(ISymbol symbol)
+    {
+        var definition = NormalizePositionSymbol(symbol);
+        var signature = definition.ToDisplayString(SymbolDisplayFormats.SignatureQualified);
+        for (var type = definition as INamedTypeSymbol ?? definition.ContainingType;
+             type is not null; type = type.ContainingType)
+        {
+            if (type.IsFileLocal)
+            {
+                return signature + "|file:" + type.MetadataName;
+            }
+        }
+        return signature;
+    }
+
+    private static SymbolResolveSuccess ToSuccess(Project project, ISymbol symbol, ISymbol? handleSymbol = null)
     {
         var projectId = project.Id.Id.ToString("D");
         var language = LanguageToken(project.Language);
-        var signature = symbol.ToDisplayString(SymbolDisplayFormats.SignatureQualified);
+        var signature = HandleSignature(handleSymbol ?? symbol);
         var handle = SymbolHandle.Create(language, projectId, signature);
         var summary = new SymbolSummary(
             Kind: symbol.Kind.ToString(),
@@ -955,12 +981,15 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
     private static ISymbol? FindBySignature(Compilation compilation, string signatureQualifiedName)
     {
+        var fileSuffix = signatureQualifiedName.LastIndexOf("|file:", StringComparison.Ordinal);
+        var displaySignature = fileSuffix < 0 ? signatureQualifiedName : signatureQualifiedName[..fileSuffix];
         foreach (var type in EnumerateAllTypes(compilation.GlobalNamespace))
         {
             if (string.Equals(
                     type.ToDisplayString(SymbolDisplayFormats.SignatureQualified),
-                    signatureQualifiedName,
-                    StringComparison.Ordinal))
+                    displaySignature,
+                    StringComparison.Ordinal)
+                && string.Equals(HandleSignature(type), signatureQualifiedName, StringComparison.Ordinal))
             {
                 return type;
             }
@@ -974,8 +1003,9 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
                 if (string.Equals(
                         member.ToDisplayString(SymbolDisplayFormats.SignatureQualified),
-                        signatureQualifiedName,
-                        StringComparison.Ordinal))
+                        displaySignature,
+                        StringComparison.Ordinal)
+                    && string.Equals(HandleSignature(member), signatureQualifiedName, StringComparison.Ordinal))
                 {
                     return member;
                 }

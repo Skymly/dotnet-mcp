@@ -46,6 +46,16 @@ public sealed partial class RoslynLanguageAdapter
             .ConfigureAwait(false);
         found.AddRange(implementations);
 
+        if (symbol is IMethodSymbol or IPropertySymbol or IEventSymbol
+            && symbol.ContainingType?.TypeKind == TypeKind.Class
+            && (symbol.IsVirtual || symbol.IsAbstract || symbol.IsOverride))
+        {
+            var overrides = await SymbolFinder
+                .FindOverridesAsync(symbol, session.Solution, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            found.AddRange(overrides);
+        }
+
         if (symbol is INamedTypeSymbol named)
         {
             if (named.TypeKind is TypeKind.Class or TypeKind.Struct)
@@ -75,9 +85,10 @@ public sealed partial class RoslynLanguageAdapter
 
         var ordered = found
             .Where(s => !SymbolEqualityComparer.Default.Equals(s, symbol))
-            .Select(s => (Symbol: s, Project: ProjectForSymbol(session.Solution, s, project!)))
-            .DistinctBy(m => (m.Project.Id.Id, SymbolKey(m.Symbol)))
+            .Select(s => (Symbol: s, Project: ProjectForSymbol(session.Solution, s, project!, cancellationToken)))
+            .DistinctBy(m => (m.Project.Id.Id, HandleSignature(m.Symbol)))
             .OrderBy(m => SymbolKey(m.Symbol), StringComparer.Ordinal)
+            .ThenBy(m => HandleSignature(m.Symbol), StringComparer.Ordinal)
             .ThenBy(m => m.Project.Id.Id.ToString("D"), StringComparer.Ordinal)
             .ToList();
 
@@ -139,15 +150,17 @@ public sealed partial class RoslynLanguageAdapter
         var chain = new List<HierarchyItem>();
         for (var current = type.BaseType; current is not null; current = current.BaseType)
         {
-            var owner = ProjectForSymbol(session.Solution, current, project!);
-            var success = ToSuccess(owner, current);
+            var (owner, source) = await SourceOwnerAsync(session.Solution, project!, current, cancellationToken)
+                .ConfigureAwait(false);
+            var success = ToSuccess(owner, current, source);
             chain.Add(new HierarchyItem(HierarchyRelationKind.BaseType, success.Handle, success.Summary));
         }
 
         foreach (var iface in type.AllInterfaces.OrderBy(SymbolKey, StringComparer.Ordinal))
         {
-            var owner = ProjectForSymbol(session.Solution, iface, project!);
-            var success = ToSuccess(owner, iface);
+            var (owner, source) = await SourceOwnerAsync(session.Solution, project!, iface, cancellationToken)
+                .ConfigureAwait(false);
+            var success = ToSuccess(owner, iface, source);
             chain.Add(new HierarchyItem(HierarchyRelationKind.Interface, success.Handle, success.Summary));
         }
 
@@ -746,7 +759,8 @@ public sealed partial class RoslynLanguageAdapter
         return (new ImplementationItem(success.Handle, success.Summary, locations), null);
     }
 
-    private static Project ProjectForSymbol(Solution solution, ISymbol symbol, Project fallback)
+    private static Project ProjectForSymbol(
+        Solution solution, ISymbol symbol, Project fallback, CancellationToken cancellationToken = default)
     {
         var source = symbol.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null);
         if (source?.SourceTree is { } tree)
@@ -758,7 +772,9 @@ public sealed partial class RoslynLanguageAdapter
             }
         }
 
-        return fallback;
+        return symbol.ContainingAssembly is { } assembly
+            ? solution.GetProject(assembly, cancellationToken) ?? fallback
+            : fallback;
     }
 
     private async Task<IReadOnlyList<CallerLocationItem>> FlattenCallerHitsForDocumentAsync(
@@ -775,7 +791,7 @@ public sealed partial class RoslynLanguageAdapter
                 continue;
             }
 
-            var owner = ProjectForSymbol(session.Solution, caller.CallingSymbol, document.Project);
+            var owner = ProjectForSymbol(session.Solution, caller.CallingSymbol, document.Project, cancellationToken);
             var success = ToSuccess(owner, caller.CallingSymbol);
 
             foreach (var location in caller.Locations)

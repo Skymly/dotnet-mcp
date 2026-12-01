@@ -71,6 +71,44 @@ namespace B { public class Widget {} }
         Assert.IsType<SymbolAmbiguousError>(error);
     }
 
+    [Fact]
+    public async Task resolve_by_name_keeps_distinct_same_named_definitions_across_projects()
+    {
+        using var workspace = new AdhocWorkspace();
+        var first = ProjectId.CreateNewId();
+        var second = ProjectId.CreateNewId();
+        var consumer = ProjectId.CreateNewId();
+        var solution = workspace.CurrentSolution;
+        foreach (var (id, name) in new[] { (first, "First"), (second, "Second"), (consumer, "Consumer") })
+        {
+            solution = solution.AddProject(ProjectInfo.Create(id, VersionStamp.Create(), name, name,
+                LanguageNames.CSharp, filePath: $@"C:\fake\{name}.csproj"));
+            solution = solution.WithProjectCompilationOptions(id, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            solution = solution.AddMetadataReference(id, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        }
+        solution = solution.AddDocument(DocumentId.CreateNewId(first), "First.cs",
+            SourceText.From("namespace Shared; public class Widget { public int Read() => 1; }"),
+            filePath: @"C:\fake\First.cs");
+        solution = solution.AddDocument(DocumentId.CreateNewId(second), "Second.cs",
+            SourceText.From("namespace Shared; public class Widget { public int Read() => 2; }"),
+            filePath: @"C:\fake\Second.cs");
+        solution = solution.AddDocument(DocumentId.CreateNewId(consumer), "Consumer.cs",
+            SourceText.From("public class Consumer { public Shared.Widget Value = new(); }"),
+            filePath: @"C:\fake\Consumer.cs");
+        solution = solution.AddProjectReference(consumer, new ProjectReference(first));
+        Assert.True(workspace.TryApplyChanges(solution));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var adapter = Adapter();
+        var (_, error) = await adapter.ResolveByNameAsync(session, "Shared.Widget");
+        Assert.IsType<SymbolAmbiguousError>(error);
+        var (scoped, scopedError) = await adapter.ResolveByNameAsync(session, "Shared.Widget", consumer.Id.ToString("D"));
+        Assert.Null(scopedError);
+        Assert.Equal(first.Id.ToString("D"), scoped!.Summary.ProjectId);
+        var (definition, definitionError) = await adapter.GetDefinitionAsync(session, scoped.Handle);
+        Assert.Null(definitionError);
+        Assert.Equal(@"C:\fake\First.cs", Assert.Single(definition!.Locations).FilePath);
+    }
+
     [Theory]
     [InlineData("Widget.M")]
     [InlineData("Lib.Widget.M")]
@@ -145,11 +183,25 @@ public class Widget
 }
 """);
         using var session = new FakeSession(workspace.CurrentSolution);
-        var (success, error) = await Adapter().ResolveByNameAsync(session, "Lib.Widget.O(int)");
-
-        Assert.Null(error);
-        Assert.NotNull(success);
-        Assert.Equal("O", success!.Summary.DisplayName);
+        var adapter = Adapter();
+        var handles = new List<string>();
+        foreach (var (signature, declaration) in new[]
+                 {
+                     ("Lib.Widget.O(int)", "public void O(int x) { }"),
+                     ("Lib.Widget.O(string)", "public void O(string x) { }")
+                 })
+        {
+            var (success, error) = await adapter.ResolveByNameAsync(session, signature);
+            Assert.Null(error);
+            Assert.NotNull(success);
+            Assert.True(SymbolHandle.TryParse(success!.Handle, out var parsed, out _));
+            Assert.Equal(signature, parsed!.SignatureQualifiedName);
+            var (source, sourceError) = await adapter.GetSourceAsync(session, success.Handle, 12000);
+            Assert.Null(sourceError);
+            Assert.Equal(declaration, Assert.Single(source!.Declarations).Text);
+            handles.Add(success.Handle);
+        }
+        Assert.NotEqual(handles[0], handles[1]);
     }
 
     [Fact]

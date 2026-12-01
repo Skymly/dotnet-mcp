@@ -125,10 +125,7 @@ public sealed partial class RoslynLanguageAdapter
                     continue;
                 }
 
-                var memberHandle = SymbolHandle.Create(
-                    parsed.Language,
-                    parsed.ProjectId,
-                    member.ToDisplayString(SymbolDisplayFormats.SignatureQualified)).Format();
+                var memberHandle = ToSuccess(project!, member).Handle;
                 if (!invalidated.Contains(memberHandle, StringComparer.Ordinal))
                 {
                     invalidated.Add(memberHandle);

@@ -2418,23 +2418,30 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             {
                 public abstract void Draw();
                 public abstract int Size { get; }
+                public virtual string Label() => "shape";
             }
 
             public class Circle : Shape
             {
                 public override void Draw() { }
                 public override int Size => 1;
+                public override string Label() => "circle";
             }
 
             public class Square : Shape
             {
                 public override void Draw() { }
                 public override int Size => 2;
+                public new string Label() => "square";
             }
 
             public class SpecialCircle : Circle
             {
             }
+
+            public class Base<T> { }
+            public interface IStore<T> { }
+            public class StringDerived : Base<int>, IStore<string> { }
             """;
 
         var projectDir = Path.GetDirectoryName(projectFilePath) ?? @"C:\fake";
