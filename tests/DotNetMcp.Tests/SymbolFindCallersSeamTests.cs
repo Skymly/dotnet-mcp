@@ -6,6 +6,74 @@ namespace DotNetMcp.Tests;
 public class SymbolFindCallersSeamTests
 {
     [Fact]
+    public async Task symbol_find_callers_pages_match_exact_four_sites_and_caller_handles()
+    {
+        var root = CreateTempDir("callers-exact");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        const string uses = """
+            namespace SampleLib;
+
+            public static class Uses
+            {
+                public static int Twice(int x) => MathOps.Add(x, x);
+                public static int Triple(int x) => MathOps.Add(x, x) + x;
+            }
+            """;
+        const string more = """
+            namespace SampleLib;
+
+            public static class MoreUses
+            {
+                public static int One() => MathOps.Add(1, 0);
+                public static int Two() => MathOps.Add(1, 1);
+            }
+            """;
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TestTrustedRoots.Create(root), FakeSolutionLoader.ImmediateWithCallers());
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var target = await ResolveHandleAsync(fx, "SampleLib.MathOps.Add");
+            var twice = await ResolveHandleAsync(fx, "SampleLib.Uses.Twice");
+            var triple = await ResolveHandleAsync(fx, "SampleLib.Uses.Triple");
+            var one = await ResolveHandleAsync(fx, "SampleLib.MoreUses.One");
+            var two = await ResolveHandleAsync(fx, "SampleLib.MoreUses.Two");
+            var expected = new[]
+            {
+                (Path.Combine(@"C:\fake", "Uses.cs"), uses.IndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Twice", twice),
+                (Path.Combine(@"C:\fake", "Uses.cs"), uses.LastIndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Triple", triple),
+                (Path.Combine(@"C:\fake", "MoreUses.cs"), more.IndexOf("Add(1, 0)", StringComparison.Ordinal), 3, "Method", "One", one),
+                (Path.Combine(@"C:\fake", "MoreUses.cs"), more.IndexOf("Add(1, 1)", StringComparison.Ordinal), 3, "Method", "Two", two),
+            }.OrderBy(x => x.Item1, StringComparer.Ordinal).ThenBy(x => x.Item2).ToArray();
+            var all = new List<CallerLocationItemDto>();
+            string? cursor = null;
+            for (var i = 0; i < 20; i++)
+            {
+                var result = await fx.Client.CallToolAsync("symbol_find_callers", new Dictionary<string, object?>
+                {
+                    ["handle"] = target, ["limit"] = 1, ["cursor"] = cursor
+                });
+                Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+                var page = InProcessMcpFixture.Deserialize<SymbolFindCallersResultDto>(result);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+            }
+            Assert.Null(cursor);
+            var actual = all.Select(x => (x.FilePath!, x.Start!.Value, x.Length!.Value,
+                    x.CallerSummary.Kind, x.CallerSummary.DisplayName, x.CallerHandle))
+                .OrderBy(x => x.Item1, StringComparer.Ordinal).ThenBy(x => x.Item2).ToArray();
+            Assert.Equal(expected, actual);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
     public async Task symbol_find_callers_returns_direct_call_sites_for_method_handle()
     {
         var root = CreateTempDir("root");

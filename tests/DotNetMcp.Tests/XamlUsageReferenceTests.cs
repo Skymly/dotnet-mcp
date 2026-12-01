@@ -11,6 +11,56 @@ namespace DotNetMcp.Tests;
 
 public class XamlUsageReferenceTests
 {
+    [Fact]
+    public async Task zero_budget_xaml_pages_advance_one_project_at_a_time_and_dedup_linked_hits()
+    {
+        using var workspace = MultiProjectRefsWorkspace(out var libId, out var appId, out var outsiderId);
+        await using var loaded = new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+        var service = Adapters();
+        var lib = libId.Id.ToString("D");
+        var ids = new[] { lib, appId.Id.ToString("D"), outsiderId.Id.ToString("D") };
+        var source = new StubXamlUsageSource(ids.Select((id, i) => (id, i)).ToDictionary(
+            pair => pair.id,
+            pair => (IReadOnlyList<XamlUsagePoint>)
+            [
+                Usage($@"C:\fake-refs\Unique{pair.i}.axaml", 10 + pair.i, 4, pair.id,
+                    XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: lib),
+                Usage(@"C:\fake-refs\Shared.axaml", 77, 4, pair.id,
+                    XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: lib)
+            ]));
+        using var session = new WorkspaceSession(loaded, epoch: 1, xamlUsageSource: source);
+        var handle = await ResolveAsync(service, session, "SampleLib.Widget.Ping()", lib);
+        var all = new List<ReferenceLocationItem>();
+        string? cursor = null;
+        var stageCalls = 0;
+        for (var i = 0; i < 30; i++)
+        {
+            var before = source.Calls.Count;
+            var isXamlStage = cursor is not null && FindRefsPageCursor.TryDecode(cursor, out _, out _, out _, out _,
+                out var stage, out _, out _, out _) && stage == 1;
+            var (page, error) = await service.FindReferencesAsync(session, handle, entireSolution: true,
+                limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(error);
+            if (isXamlStage)
+            {
+                stageCalls++;
+                Assert.InRange(source.Calls.Count - before, 0, 1);
+            }
+            all.AddRange(page!.Items);
+            cursor = page.NextCursor;
+            if (!page.Truncated) break;
+            Assert.NotNull(cursor);
+        }
+        Assert.Null(cursor);
+        Assert.True(stageCalls >= 3);
+        Assert.Equal(3, source.Calls.Count);
+        Assert.Equal(3, source.Calls.Distinct().Count());
+        var xaml = all.Where(x => x.XamlUsage is not null).ToArray();
+        Assert.Equal(4, xaml.Length);
+        Assert.Single(xaml, x => x.FilePath!.EndsWith("Shared.axaml", StringComparison.Ordinal));
+        Assert.Equal(4, xaml.DistinctBy(x => (x.FilePath, x.Start, x.Length, x.XamlUsage)).Count());
+    }
+
     private const string AxamlPath = @"C:\fake-xaml-refs\MainWindow.axaml";
 
     private const string AxamlAll = """
@@ -223,7 +273,8 @@ public class XamlUsageReferenceTests
             out var stage, out var tool, out var queryId, out var decodeError));
         Assert.Null(decodeError);
         Assert.Equal(1, stage);
-        Assert.Equal(0, docIndex);
+        var orderedScope = new[] { libGuid, appGuid }.OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        Assert.Equal(Array.IndexOf(orderedScope, appGuid), docIndex);
         Assert.Equal(1, locOffset);
         Assert.Equal("symbol_find_references", tool);
         Assert.Equal(handle, queryId);
@@ -570,14 +621,19 @@ public class XamlUsageReferenceTests
     private sealed class StubXamlUsageSource(IReadOnlyDictionary<string, IReadOnlyList<XamlUsagePoint>> byProject)
         : IXamlUsageSource
     {
+        public List<string> Calls { get; } = [];
+
         public Task<IReadOnlyList<XamlUsagePoint>> GetUsagesAsync(
             IWorkspaceSession session,
             string projectId,
-            CancellationToken ct = default) =>
-            Task.FromResult(
+            CancellationToken ct = default)
+        {
+            Calls.Add(projectId);
+            return Task.FromResult(
                 byProject.TryGetValue(projectId, out var usages)
                     ? usages
                     : (IReadOnlyList<XamlUsagePoint>)[]);
+        }
 
         public Task<XamlUsagePoint?> FindAtPositionAsync(
             IWorkspaceSession session,

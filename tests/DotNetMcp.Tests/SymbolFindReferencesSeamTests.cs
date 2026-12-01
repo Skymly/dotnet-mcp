@@ -132,6 +132,23 @@ public class SymbolFindReferencesSeamTests
             Assert.NotEqual(
                 KeyOf(first.Items[0]),
                 KeyOf(second.Items[0]));
+            var all = first.Items.Concat(second.Items).ToList();
+            var cursor = second.NextCursor;
+            for (var i = 0; i < 20 && cursor is not null; i++)
+            {
+                var response = await fx.Client.CallToolAsync("symbol_find_references",
+                    new Dictionary<string, object?>
+                    {
+                        ["handle"] = handle, ["entireSolution"] = true, ["limit"] = 1, ["cursor"] = cursor
+                    });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(response);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+            }
+            Assert.Null(cursor);
+            Assert.Equal(all.Count, all.DistinctBy(KeyOf).Count());
+            Assert.Single(all, i => i.Kind == ReferenceLocationKind.Definition);
         }
         finally
         {
