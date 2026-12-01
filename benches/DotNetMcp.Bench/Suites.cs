@@ -162,7 +162,7 @@ internal static class Suites
 
     private static async Task RunSampleFilterAsync(ScenarioRunner runner, McpBenchHost host, string path)
     {
-        var workspace = await runner.OpenWorkspaceAsync(host, "SampleFilter", path)
+        var workspace = await runner.OpenWorkspaceAsync(host, "SampleFilter", path, restoreFixture: true)
             .ConfigureAwait(false);
         if (workspace is null)
         {
@@ -215,7 +215,7 @@ internal static class Suites
 
     private static async Task RunMixedAsync(ScenarioRunner runner, McpBenchHost host, string path)
     {
-        var workspace = await runner.OpenWorkspaceAsync(host, "MixedWithFs", path)
+        var workspace = await runner.OpenWorkspaceAsync(host, "MixedWithFs", path, restoreFixture: true)
             .ConfigureAwait(false);
         if (workspace is null)
         {

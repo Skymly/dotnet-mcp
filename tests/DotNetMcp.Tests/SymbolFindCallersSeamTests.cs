@@ -32,7 +32,7 @@ public class SymbolFindCallersSeamTests
         try
         {
             await using var fx = new InProcessMcpFixture(
-                TestTrustedRoots.Create(root), FakeSolutionLoader.ImmediateWithCallers());
+                TestTrustedRoots.Create(root), FakeSolutionLoader.ImmediateWithCallers(Path.Combine(root, "CallerLib.csproj")));
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
             var target = await ResolveHandleAsync(fx, "SampleLib.MathOps.Add");
             var twice = await ResolveHandleAsync(fx, "SampleLib.Uses.Twice");
@@ -41,10 +41,10 @@ public class SymbolFindCallersSeamTests
             var two = await ResolveHandleAsync(fx, "SampleLib.MoreUses.Two");
             var expected = new[]
             {
-                (Path.Combine(@"C:\fake", "Uses.cs"), uses.IndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Twice", twice),
-                (Path.Combine(@"C:\fake", "Uses.cs"), uses.LastIndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Triple", triple),
-                (Path.Combine(@"C:\fake", "MoreUses.cs"), more.IndexOf("Add(1, 0)", StringComparison.Ordinal), 3, "Method", "One", one),
-                (Path.Combine(@"C:\fake", "MoreUses.cs"), more.IndexOf("Add(1, 1)", StringComparison.Ordinal), 3, "Method", "Two", two),
+                (Path.Combine(root, "Uses.cs"), uses.IndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Twice", twice),
+                (Path.Combine(root, "Uses.cs"), uses.LastIndexOf("Add(x, x)", StringComparison.Ordinal), 3, "Method", "Triple", triple),
+                (Path.Combine(root, "MoreUses.cs"), more.IndexOf("Add(1, 0)", StringComparison.Ordinal), 3, "Method", "One", one),
+                (Path.Combine(root, "MoreUses.cs"), more.IndexOf("Add(1, 1)", StringComparison.Ordinal), 3, "Method", "Two", two),
             }.OrderBy(x => x.Item1, StringComparer.Ordinal).ThenBy(x => x.Item2).ToArray();
             var all = new List<CallerLocationItemDto>();
             string? cursor = null;
@@ -52,7 +52,9 @@ public class SymbolFindCallersSeamTests
             {
                 var result = await fx.Client.CallToolAsync("symbol_find_callers", new Dictionary<string, object?>
                 {
-                    ["handle"] = target, ["limit"] = 1, ["cursor"] = cursor
+                    ["handle"] = target,
+                    ["limit"] = 1,
+                    ["cursor"] = cursor
                 });
                 Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
                 var page = InProcessMcpFixture.Deserialize<SymbolFindCallersResultDto>(result);

@@ -33,6 +33,8 @@ directly. Isolated microbenchmarks (handle parse, path policy) may be added late
 
 `all` = fixtures + synthetic (not scale).
 
+Copied SDK fixtures are restored as setup outside the measured open; scale and user workspaces are never restored.
+
 ## Metrics (every scenario)
 
 - Wall clock: min / mean / p50 / p95 / max (warmup discarded)

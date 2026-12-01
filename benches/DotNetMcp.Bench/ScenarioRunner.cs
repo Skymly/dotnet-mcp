@@ -26,7 +26,8 @@ internal sealed class ScenarioRunner
     public async Task<WorkspaceCase?> OpenWorkspaceAsync(
         McpBenchHost host,
         string name,
-        string path)
+        string path,
+        bool restoreFixture = false)
     {
         if (!File.Exists(path))
         {
@@ -53,6 +54,12 @@ internal sealed class ScenarioRunner
         _sampler.BeginScenario();
         try
         {
+            if (restoreFixture)
+            {
+                await WorkspacePrep.RestoreFixtureAsync(path, _options.ReadyTimeout).ConfigureAwait(false);
+                _sampler.BeginScenario();
+            }
+
             var (returnMs, status, readyMs) = await WorkspacePrep
                 .OpenUntilReadyAsync(host, path, _options.ReadyTimeout)
                 .ConfigureAwait(false);

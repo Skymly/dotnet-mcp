@@ -232,6 +232,34 @@ internal sealed class WorkspaceCase
 
 internal static class WorkspacePrep
 {
+    internal static async Task RestoreFixtureAsync(string path, TimeSpan timeout)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = Path.GetDirectoryName(path)!,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        start.ArgumentList.Add("restore");
+        start.ArgumentList.Add(path);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to launch dotnet restore.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
+        }
+        var output = (await stdout.ConfigureAwait(false)) + (await stderr.ConfigureAwait(false));
+        if (process.ExitCode != 0) throw new InvalidOperationException($"Fixture restore failed ({process.ExitCode}): {output}");
+    }
+
     public static int CleanBinObj(string root)
     {
         if (!Directory.Exists(root))
