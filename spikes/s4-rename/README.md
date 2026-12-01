@@ -8,7 +8,7 @@ Issue [#85](https://github.com/Skymly/dotnet-mcp/issues/85)（阻断 Spec [#84](
 
 - .NET SDK 10
 - 产品 `DotNetMcp.Core` / `DotNetMcp.Server`（句柄、归因、WriteSuppression、WorkspaceHost）
-- Roslyn Workspaces **5.6.0**
+- Roslyn Workspaces 由当前产品项目传递依赖（当前仓库固定版本）；历史实验使用 **5.6.0**。
 - `tests/fixtures/CustomGenerator`（生成成员 Origin）
 
 ## 如何跑
@@ -25,7 +25,7 @@ dotnet test src/S4.Verification/S4.Verification.csproj
 | 路径 | 作用 |
 |------|------|
 | `fixtures/RenameApp` | 跨文件手写 rename fixture（`Widget.Ping` ← `Caller`） |
-| `src/S4.Verification` | xUnit 验证（接缝 = Roslyn Renamer + 产品 WorkspaceHost / SymbolQueryService） |
+| `src/S4.Verification` | xUnit 验证（接缝 = Roslyn Renamer + 产品 WorkspaceHost / RoslynLanguageAdapter） |
 | `data/` | 成本观测 JSON |
 
 ## 完成判据

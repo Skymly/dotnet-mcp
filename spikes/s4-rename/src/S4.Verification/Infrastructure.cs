@@ -59,7 +59,10 @@ internal sealed class ManualWorkspaceFileWatcher : IWorkspaceFileWatcher
 
     public bool IsStarted { get; private set; }
 
-    public void Start(IReadOnlyList<string> roots, Action<IReadOnlyList<string>> onPathsChanged)
+    public void Start(
+        IReadOnlyList<string> roots,
+        Action<IReadOnlyList<string>> onPathsChanged,
+        Action? onWatchLost = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _onPathsChanged = onPathsChanged;
@@ -277,7 +280,6 @@ internal static class RenameWorkspace
             DefaultOptions,
             newName,
             cancellationToken).ConfigureAwait(false);
-        sw.Stop();
 
         var slices = new List<TextSlice>();
         var changes = renamed.GetChanges(solution);
@@ -303,6 +305,7 @@ internal static class RenameWorkspace
             }
         }
 
+        sw.Stop();
         return (renamed, slices, sw.Elapsed);
     }
 
@@ -384,6 +387,14 @@ internal sealed class RenameApplyHost
 
     public WorkspaceSession Session() => new(_loaded, _epoch);
 
+    public void OnPathsChanged(IReadOnlyList<string> paths)
+    {
+        if (paths.Any(path => !WriteSuppression.IsSuppressed(path)))
+        {
+            _epoch++;
+        }
+    }
+
     public async Task<RenamePreview> PreviewAsync(
         ISymbol symbol,
         string newName,
@@ -393,7 +404,7 @@ internal sealed class RenameApplyHost
         var session = Session();
         var project = session.Solution.Projects.Single();
         var oldHandle = SymbolHandle.Create(
-            SymbolQueryService.CSharpLanguage,
+            RoslynLanguageAdapter.CSharpLanguage,
             project.Id.Id.ToString("D"),
             symbol.ToDisplayString(DisplayFormat)).Format();
 
@@ -483,4 +494,3 @@ internal static class Observation
             JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
     }
 }
-
