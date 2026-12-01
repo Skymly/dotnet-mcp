@@ -1,10 +1,61 @@
+using System.Text.Json;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class XamlDiagnosticsSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public XamlDiagnosticsSeamTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public async Task xaml_diagnostic_offsets_use_raw_xml_line_rules()
+    {
+        var root = CreateTempDir("xml-offsets");
+        var solution = Path.Combine(root, "App.slnx");
+        var path = Path.Combine(root, "MainWindow.axaml");
+        const string source =
+            "<?xml version=\"1.0\"?>\r\n" +
+            "<Window xmlns=\"https://github.com/avaloniaui\" xmlns:local=\"using:SampleApp\">\r" +
+            "    <!-- 😀\u2028 not an XML line break --> <local:NoSuchControl />\r\n" +
+            "    <local:Customer NotAProp=\"1\" />\r" +
+            "</Window>";
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        await File.WriteAllTextAsync(path, source);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TestTrustedRoots.Create(root), FakeSolutionLoader.ImmediateWithAvalonia());
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var response = await fx.Client.CallToolAsync("xaml_diagnostics",
+                new Dictionary<string, object?> { ["path"] = path });
+            Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+            using var json = JsonDocument.Parse(InProcessMcpFixture.TextOf(response));
+            var items = json.RootElement.GetProperty("items").EnumerateArray().ToArray();
+            foreach (var (id, expected, line, column) in new[]
+            {
+                ("XAML0001", "local:NoSuchControl", 3, 41),
+                ("XAML0002", "NotAProp", 4, 21)
+            })
+            {
+                var item = Assert.Single(items, d => d.GetProperty("id").GetString() == id);
+                var start = item.GetProperty("start").GetInt32();
+                var length = item.GetProperty("length").GetInt32();
+                _output.WriteLine($"{id} {path} start={start} length={length}, {item.GetRawText()}");
+                Assert.Equal(source.IndexOf(expected, StringComparison.Ordinal), start);
+                Assert.Equal(expected, source.Substring(start, length));
+                Assert.Equal((line, column), (item.GetProperty("line").GetInt32(), item.GetProperty("column").GetInt32()));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Fact]
     public async Task zero_budget_preserves_binding_semantics_for_fully_qualified_datatype()
     {

@@ -1023,6 +1023,7 @@ public sealed class XamlDocumentService
 
         var elementIndex = 0;
         var processed = false;
+        int[]? lineStarts = null;
         try
         {
             using var reader = CreateReader(root.Text);
@@ -1084,7 +1085,7 @@ public sealed class XamlDocumentService
                 {
                     nodeItems.Add(Diag("XAML0001", "Error",
                         $"Unknown element '{FormatName(prefix, local)}' given xmlns.",
-                        path, lineInfo, reader.Name.Length, projectId));
+                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                 }
 
                 if (reader.HasAttributes && reader.MoveToFirstAttribute())
@@ -1102,7 +1103,7 @@ public sealed class XamlDocumentService
                             {
                                 nodeItems.Add(Diag("XAML0004", "Error",
                                     $"x:Name '{named}' has no matching NameGenerator field on '{classType.ToDisplayString()}'.",
-                                    path, lineInfo, reader.Name.Length, projectId));
+                                    path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                             }
                         }
 
@@ -1125,13 +1126,13 @@ public sealed class XamlDocumentService
                                 {
                                     nodeItems.Add(Diag("XAML0003", "Error",
                                         $"Binding path '{bindingPath}' is invalid: {bindError.Message}",
-                                        path, lineInfo, reader.Name.Length, projectId));
+                                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                                 }
                                 else if (symbolError is not null)
                                 {
                                     nodeItems.Add(Diag("XAML0005", "Error",
                                         $"x:DataType '{effectiveDataType}' could not be resolved: {symbolError.Message}",
-                                        path, lineInfo, reader.Name.Length, projectId));
+                                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                                 }
                             }
                         }
@@ -1142,7 +1143,7 @@ public sealed class XamlDocumentService
                         {
                             nodeItems.Add(Diag("XAML0002", "Error",
                                 $"Unknown property '{reader.LocalName}' on '{elementType.ToDisplayString()}'.",
-                                path, lineInfo, reader.Name.Length, projectId));
+                                path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                         }
                     } while (reader.MoveToNextAttribute());
                     reader.MoveToElement();
@@ -1311,18 +1312,47 @@ public sealed class XamlDocumentService
     private static string FormatName(string prefix, string local) =>
         string.IsNullOrEmpty(prefix) ? local : $"{prefix}:{local}";
 
+    private static int[] XmlLineStarts(string text)
+    {
+        var starts = new List<int> { 0 };
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\r')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                starts.Add(i + 1);
+            }
+            else if (text[i] == '\n')
+            {
+                starts.Add(i + 1);
+            }
+        }
+        return [.. starts];
+    }
+
     private static DiagnosticItem Diag(
         string id,
         string severity,
         string message,
         string path,
+        string text,
+        int[] lineStarts,
         IXmlLineInfo? lineInfo,
-        int spanLength,
+        string name,
         string projectId)
     {
         int? line = lineInfo is not null && lineInfo.HasLineInfo() ? lineInfo.LineNumber : null;
         int? column = lineInfo is not null && lineInfo.HasLineInfo() ? lineInfo.LinePosition : null;
-        var width = Math.Max(spanLength, 1);
+        var width = Math.Max(name.Length, 1);
+        int? startOffset = null;
+        if (line is > 0 && line <= lineStarts.Length && column is > 0)
+        {
+            var candidate = (long)lineStarts[line.Value - 1] + column.Value - 1;
+            var endOfLine = line.Value < lineStarts.Length ? lineStarts[line.Value] : text.Length;
+            if (candidate + name.Length <= endOfLine && candidate + name.Length <= text.Length &&
+                text.AsSpan((int)candidate, name.Length).SequenceEqual(name.AsSpan()))
+                startOffset = (int)candidate;
+        }
         return new DiagnosticItem(
             id,
             severity,
@@ -1332,7 +1362,9 @@ public sealed class XamlDocumentService
             column,
             line,
             column is int start ? start + width : null,
-            projectId);
+            projectId,
+            Start: startOffset,
+            Length: startOffset is null ? null : name.Length);
     }
 
 

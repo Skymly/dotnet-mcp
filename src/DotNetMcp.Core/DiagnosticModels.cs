@@ -14,7 +14,9 @@ public sealed record DiagnosticItem(
     int? EndColumn,
     string ProjectId,
     string? Error = null,
-    string? SuggestedAction = null);
+    string? SuggestedAction = null,
+    int? Start = null,
+    int? Length = null);
 
 /// <summary>
 /// project_diagnostics payload (issue #546): the paged items plus the degraded

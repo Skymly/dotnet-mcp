@@ -141,7 +141,9 @@ public sealed partial class RoslynLanguageAdapter
             Column: column,
             EndLine: endLine,
             EndColumn: endColumn,
-            ProjectId: projectId);
+            ProjectId: projectId,
+            Start: location.IsInSource ? location.SourceSpan.Start : null,
+            Length: location.IsInSource ? location.SourceSpan.Length : null);
     }
 
 }

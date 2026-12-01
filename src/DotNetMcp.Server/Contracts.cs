@@ -310,6 +310,8 @@ public sealed record DiagnosticItemDto
     public required string ProjectId { get; init; }
     public string? Error { get; init; }
     public string? SuggestedAction { get; init; }
+    public int? Start { get; init; }
+    public int? Length { get; init; }
 }
 
 public sealed record ProjectDiagnosticsResultDto

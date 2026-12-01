@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using DotNetMcp.Core;
+using Microsoft.CodeAnalysis.Text;
 using FSharpCheckProjectResults = global::FSharp.Compiler.CodeAnalysis.FSharpCheckProjectResults;
 
 namespace DotNetMcp.FSharp;
@@ -78,18 +79,34 @@ public sealed partial class FSharpSymbolQueryService
                 "Retry project_diagnostics; if it keeps failing, call workspace_list_projects and confirm the projectId."));
         }
 
+        var documents = project.Documents
+            .Select(document => (document.Path, Text: SourceText.From(document.Text)))
+            .ToArray();
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var items = check.Diagnostics
             .Where(d => d.Severity.ToString() is "Error" or "Warning")
-            .Select(d => new DiagnosticItem(
-                Id: d.ErrorNumber > 0 ? $"FS{d.ErrorNumber:D4}" : (d.Subcategory ?? "FS"),
-                Severity: d.Severity.ToString(),
-                Message: d.Message,
-                FilePath: string.IsNullOrWhiteSpace(d.FileName) ? null : d.FileName,
-                Line: d.StartLine,
-                Column: d.StartColumn + 1,
-                EndLine: d.EndLine,
-                EndColumn: d.EndColumn + 1,
-                ProjectId: projectId))
+            .Select(d =>
+            {
+                var diagnosticPath = !string.IsNullOrWhiteSpace(d.FileName) && Path.IsPathFullyQualified(d.FileName)
+                    ? TryFullPath(d.FileName) : null;
+                var text = documents.FirstOrDefault(document =>
+                    string.Equals(document.Path, d.FileName, pathComparison) ||
+                    (diagnosticPath is not null && TryFullPath(document.Path) is { } documentPath &&
+                     string.Equals(documentPath, diagnosticPath, pathComparison))).Text;
+                var (start, length) = DiagnosticSpan(text, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn);
+                return new DiagnosticItem(
+                    Id: d.ErrorNumber > 0 ? $"FS{d.ErrorNumber:D4}" : (d.Subcategory ?? "FS"),
+                    Severity: d.Severity.ToString(),
+                    Message: d.Message,
+                    FilePath: string.IsNullOrWhiteSpace(d.FileName) ? null : d.FileName,
+                    Line: d.StartLine,
+                    Column: d.StartColumn + 1,
+                    EndLine: d.EndLine,
+                    EndColumn: d.EndColumn + 1,
+                    ProjectId: projectId,
+                    Start: start,
+                    Length: length);
+            })
             .OrderBy(d => d.Id, StringComparer.Ordinal)
             .ThenBy(d => d.FilePath ?? string.Empty, StringComparer.Ordinal)
             .ThenBy(d => d.Line ?? -1)
@@ -120,6 +137,22 @@ public sealed partial class FSharpSymbolQueryService
             page, MissingMetadataDiagnostics.CountIn(items),
             project.MissingDependencyOutputs.Count > 0 ? project.MissingDependencyOutputs : null,
             unresolvedAnalyzers.Count > 0 ? unresolvedAnalyzers : null), null);
+    }
+
+    private static (int? Start, int? Length) DiagnosticSpan(
+        SourceText? text, int startLine, int startColumn, int endLine, int endColumn)
+    {
+        if (text is null || startLine < 1 || endLine < 1 ||
+            startLine > text.Lines.Count || endLine > text.Lines.Count ||
+            startColumn < 0 || endColumn < 0)
+            return (null, null);
+        var start = text.Lines[startLine - 1];
+        var end = text.Lines[endLine - 1];
+        if (startColumn > start.Span.Length || endColumn > end.Span.Length)
+            return (null, null);
+        var startOffset = start.Start + startColumn;
+        var endOffset = end.Start + endColumn;
+        return endOffset < startOffset ? (null, null) : (startOffset, endOffset - startOffset);
     }
 
     private Task<FSharpCheckProjectResults?> DiagnosticCheckAsync(

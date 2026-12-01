@@ -1,8 +1,10 @@
+using System.Text.Json;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
@@ -14,6 +16,113 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class UnifiedPositionSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public UnifiedPositionSeamTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public async Task csharp_diagnostic_offsets_are_serialized_and_locator_round_trips()
+    {
+        var root = CreateTempDir("diagnostic-position");
+        var solutionPath = Path.Combine(root, "App.slnx");
+        var path = Path.Combine(root, "Host.cs");
+        const string source = "// comment\r\n#line 500 \"elsewhere.cs\"\r\nclass C { /* 😀 */ MissingType Field; }\r\n";
+        await File.WriteAllTextAsync(solutionPath, "<Solution></Solution>");
+        try
+        {
+            var loader = new FakeSolutionLoader(TimeSpan.Zero, () =>
+            {
+                var loaded = FakeSolutionLoader.CreateDynamicLoaded(Path.Combine(root, "Test.csproj"));
+                var document = loaded.Solution.Projects.Single().Documents.Single();
+                Assert.True(loaded.Workspace.TryApplyChanges(
+                    loaded.Solution.WithDocumentText(document.Id, SourceText.From(source))));
+                return new LoadedSolution(loaded.Workspace, loaded.Workspace.CurrentSolution, warnings: []);
+            });
+            await using var fx = new InProcessMcpFixture(TestTrustedRoots.Create(root), loader);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solutionPath);
+            var listed = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            var projectId = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(listed).Projects).ProjectId;
+            var response = await fx.Client.CallToolAsync("project_diagnostics",
+                new Dictionary<string, object?> { ["projectId"] = projectId });
+            Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+            using var json = JsonDocument.Parse(InProcessMcpFixture.TextOf(response));
+            var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray(),
+                d => d.GetProperty("id").GetString() == "CS0246");
+            var start = item.GetProperty("start").GetInt32();
+            var length = item.GetProperty("length").GetInt32();
+            _output.WriteLine($"CS0246 {path} start={start} length={length}, {item.GetRawText()}");
+            Assert.Equal(source.IndexOf("MissingType", StringComparison.Ordinal), start);
+            Assert.Equal("MissingType", source.Substring(start, length));
+            var locator = new Dictionary<string, object?>
+            {
+                ["projectId"] = projectId, ["diagnosticId"] = "CS0246", ["filePath"] = path,
+                ["line"] = item.GetProperty("line").GetInt32(), ["column"] = item.GetProperty("column").GetInt32(),
+                ["endLine"] = item.GetProperty("endLine").GetInt32(), ["endColumn"] = item.GetProperty("endColumn").GetInt32()
+            };
+            var fixes = await fx.Client.CallToolAsync("diagnostics_list_fixes", locator);
+            Assert.True(fixes.IsError is not true, InProcessMcpFixture.TextOf(fixes));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task fsharp_diagnostic_offsets_use_frozen_source_text()
+    {
+        var root = CreateTempDir("fsharp-diagnostic-position");
+        var solutionPath = Path.Combine(root, "App.slnx");
+        var sourcePath = Path.Combine(root, "Broken.fs");
+        const string source = "module Broken\r\nlet result = \"😀\", MissingName\n#line 200 \"Missing.fs\"\r\nlet ghost = AnotherUnknown\r\n";
+        await File.WriteAllTextAsync(solutionPath, "<Solution></Solution>");
+        await File.WriteAllTextAsync(sourcePath, source);
+        try
+        {
+            var loader = new FakeSolutionLoader(TimeSpan.Zero, () =>
+            {
+                var workspace = new AdhocWorkspace();
+                var project = ProjectId.CreateNewId();
+                var document = DocumentId.CreateNewId(project);
+                var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(
+                    project, VersionStamp.Create(), "BrokenFs", "BrokenFs", LanguageNames.FSharp,
+                    filePath: Path.Combine(root, "Broken.fsproj")))
+                    .AddDocument(document, "Broken.fs", SourceText.From(source), filePath: sourcePath);
+                Assert.True(workspace.TryApplyChanges(solution));
+                return new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+            });
+            await using var fx = new InProcessMcpFixture(TestTrustedRoots.Create(root), loader,
+                softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = TimeSpan.FromSeconds(30) });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solutionPath);
+            var listed = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            var projectId = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(listed).Projects).ProjectId;
+            var response = await fx.Client.CallToolAsync("project_diagnostics",
+                new Dictionary<string, object?> { ["projectId"] = projectId });
+            Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+            using var json = JsonDocument.Parse(InProcessMcpFixture.TextOf(response));
+            var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray(),
+                d => d.GetProperty("id").GetString() == "FS0039" &&
+                    d.GetProperty("message").GetString()!.Contains("MissingName", StringComparison.Ordinal));
+            var start = item.GetProperty("start").GetInt32();
+            var length = item.GetProperty("length").GetInt32();
+            _output.WriteLine($"FS0039 {sourcePath} start={start} length={length}, {item.GetRawText()}");
+            Assert.Equal(source.IndexOf("MissingName", StringComparison.Ordinal), start);
+            Assert.Equal("MissingName", source.Substring(start, length));
+            Assert.Equal((2, 20, 2, 31), (item.GetProperty("line").GetInt32(), item.GetProperty("column").GetInt32(),
+                item.GetProperty("endLine").GetInt32(), item.GetProperty("endColumn").GetInt32()));
+            var missingFile = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray(),
+                d => d.GetProperty("id").GetString() == "FS0039" &&
+                    d.GetProperty("message").GetString()!.Contains("AnotherUnknown", StringComparison.Ordinal));
+            _output.WriteLine($"F# missing snapshot diagnostic: {missingFile.GetRawText()}");
+            Assert.False(missingFile.TryGetProperty("start", out _));
+            Assert.False(missingFile.TryGetProperty("length", out _));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Fact]
     public async Task csharp_symbol_locations_satisfy_the_unified_invariant()
     {
