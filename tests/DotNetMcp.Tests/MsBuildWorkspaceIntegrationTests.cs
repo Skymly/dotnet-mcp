@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
 
@@ -915,6 +918,18 @@ public class MsBuildWorkspaceIntegrationTests
         try
         {
             RunDotnetBuild(fsproj);
+            var assemblyPath = Path.Combine(root, "FsApp", "bin", "Release", "net8.0", "FsApp.dll");
+            using (var stream = File.OpenRead(assemblyPath))
+            using (var pe = new PEReader(stream))
+            {
+                var metadata = pe.GetMetadataReader();
+                var module = Assert.Single(metadata.TypeDefinitions.Select(metadata.GetTypeDefinition), type =>
+                    metadata.GetString(type.Namespace) == "FsApp" &&
+                    metadata.GetString(type.Name) == "Use");
+                Assert.Contains(module.GetMethods().Select(metadata.GetMethodDefinition), method =>
+                    metadata.GetString(method.Name) == "take" &&
+                    (method.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public);
+            }
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
                 solutionLoader: null);

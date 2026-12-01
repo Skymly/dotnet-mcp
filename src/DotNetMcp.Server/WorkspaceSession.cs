@@ -479,7 +479,10 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
                 cancellationToken);
         }
 
-        return documents;
+        return documents
+            .OrderBy(document => Path.ChangeExtension(document.Path, null), PathPolicy.Comparer)
+            .ThenBy(document => Path.GetExtension(document.Path).Equals(".fsi", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToArray();
     }
 
     private static void EnumerateFsFilesSkippingSymlinkDirs(

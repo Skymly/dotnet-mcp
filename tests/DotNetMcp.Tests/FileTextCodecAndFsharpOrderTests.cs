@@ -275,7 +275,7 @@ public class FSharpSignatureFileTests
     }
 
     [Fact]
-    public void enumeration_fallback_includes_fsi_after_fs()
+    public async Task enumeration_fallback_checks_signature_before_implementation()
     {
         var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fsi-enum-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -291,8 +291,32 @@ public class FSharpSignatureFileTests
                 </Project>
                 """);
 
-            var names = CaptureNames(dir);
-            Assert.Equal(new[] { "Widget.fs", "Widget.fsi" }, names);
+            using var workspace = new AdhocWorkspace();
+            var projectId = ProjectId.CreateNewId();
+            var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(
+                projectId, VersionStamp.Create(), "Lib", "Lib", LanguageNames.FSharp,
+                filePath: Path.Combine(dir, "Lib.fsproj")));
+            Assert.True(workspace.TryApplyChanges(solution));
+            await using var loaded = new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+            var snapshot = WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch: 1, TrustedRoots.Create([dir]));
+            using var session = new WorkspaceSession(loaded, epoch: 1, fsharpSnapshot: snapshot);
+            var project = Assert.Single(snapshot.Projects);
+            var adapter = new DotNetMcp.FSharp.FSharpSymbolQueryService();
+            var (diagnostics, diagnosticError) = await adapter.GetProjectDiagnosticsAsync(session, project.ProjectId);
+            Assert.Null(diagnosticError);
+            Assert.Empty(diagnostics!.Page.Items);
+            var (resolved, resolveError) = await adapter.ResolveByNameAsync(session, "Widget.ping", project.ProjectId);
+            Assert.Null(resolveError);
+            Assert.NotNull(resolved);
+            Assert.Equal(new[] { "Widget.fsi", "Widget.fs" },
+                project.Documents.Select(d => Path.GetFileName(d.Path)).ToArray());
+
+            File.WriteAllText(Path.Combine(dir, "Widget.fs"), "module Widget\nlet ping () = \"wrong\"\n");
+            var broken = WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch: 2, TrustedRoots.Create([dir]));
+            using var brokenSession = new WorkspaceSession(loaded, epoch: 2, fsharpSnapshot: broken);
+            var (brokenDiagnostics, brokenError) = await adapter.GetProjectDiagnosticsAsync(brokenSession, project.ProjectId);
+            Assert.Null(brokenError);
+            Assert.Contains(brokenDiagnostics!.Page.Items, item => item.Severity == "Error");
         }
         finally
         {
