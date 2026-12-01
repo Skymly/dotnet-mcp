@@ -213,7 +213,9 @@ public sealed class XamlUsageIndex : IXamlUsageSource
 
                 var dataType = XamlDocumentService.GetXamlDirective(reader, "DataType");
                 var effectiveDataType = !string.IsNullOrWhiteSpace(dataType)
-                    ? dataType.Trim()
+                    ? XamlMarkup.TryReadTypeToken(dataType, reader.LookupNamespace, out var token)
+                        ? token.Value
+                        : string.Empty
                     : ctx.CurrentDataType;
                 if (!reader.IsEmptyElement)
                 {
@@ -267,8 +269,8 @@ public sealed class XamlUsageIndex : IXamlUsageSource
                 var ownerLength = prefix.Length == 0
                     ? ownerLocal.Length
                     : prefix.Length + 1 + ownerLocal.Length;
-                Emit(ctx, start, ownerLength, XamlUsageKind.ElementType,
-                    XamlUsageConfidence.Exact, ownerType, ctx.Project);
+                await EmitAsync(ctx, start, ownerLength, XamlUsageKind.ElementType,
+                    XamlUsageConfidence.Exact, ownerType, ctx.Project, ct).ConfigureAwait(false);
             }
 
             return null;
@@ -277,8 +279,8 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         var elementType = await ResolveElementTypeCachedAsync(ctx, prefix, local, ct).ConfigureAwait(false);
         if (elementType is not null)
         {
-            Emit(ctx, start, reader.Name.Length, XamlUsageKind.ElementType,
-                XamlUsageConfidence.Exact, elementType, ctx.Project);
+            await EmitAsync(ctx, start, reader.Name.Length, XamlUsageKind.ElementType,
+                XamlUsageConfidence.Exact, elementType, ctx.Project, ct).ConfigureAwait(false);
         }
 
         return elementType;
@@ -337,20 +339,22 @@ public sealed class XamlUsageIndex : IXamlUsageSource
                 case "Class" when ctx.ClassType is not null:
                     if (TryFindToken(rawValue, reader.Value.Trim(), out var classToken))
                     {
-                        Emit(ctx, xValueSpan.Start + classToken.Offset, classToken.Value.Length,
-                            XamlUsageKind.XClass, XamlUsageConfidence.Exact, ctx.ClassType, ctx.Project);
+                        await EmitAsync(ctx, xValueSpan.Start + classToken.Offset, classToken.Value.Length,
+                            XamlUsageKind.XClass, XamlUsageConfidence.Exact, ctx.ClassType, ctx.Project, ct)
+                            .ConfigureAwait(false);
                     }
 
                     break;
                 case "DataType":
-                    if (TryExtractTypeToken(rawValue, out var dataToken))
+                    if (XamlMarkup.TryReadTypeToken(rawValue, reader.LookupNamespace, out var dataToken))
                     {
                         var (type, _) = await ResolveTypeTokenAsync(ctx, dataToken.Value, ct)
                             .ConfigureAwait(false);
                         if (type is not null)
                         {
-                            Emit(ctx, xValueSpan.Start + dataToken.Offset, dataToken.Value.Length,
-                                XamlUsageKind.XDataType, XamlUsageConfidence.Exact, type, ctx.Project);
+                            await EmitAsync(ctx, xValueSpan.Start + dataToken.Offset, dataToken.Value.Length,
+                                XamlUsageKind.XDataType, XamlUsageConfidence.Exact, type, ctx.Project, ct)
+                                .ConfigureAwait(false);
                         }
                     }
 
@@ -363,8 +367,9 @@ public sealed class XamlUsageIndex : IXamlUsageSource
                             ctx.Project, ctx.ClassType, nameValue, publicOnly: false);
                         if (lookup?.Member is IFieldSymbol field)
                         {
-                            Emit(ctx, xValueSpan.Start + nameToken.Offset, nameToken.Value.Length,
-                                XamlUsageKind.XName, XamlUsageConfidence.Exact, field, ctx.Project);
+                            await EmitAsync(ctx, xValueSpan.Start + nameToken.Offset, nameToken.Value.Length,
+                                XamlUsageKind.XName, XamlUsageConfidence.Exact, field, ctx.Project, ct)
+                                .ConfigureAwait(false);
                         }
                     }
 
@@ -386,16 +391,16 @@ public sealed class XamlUsageIndex : IXamlUsageSource
             var member = lookup?.Member ?? (ISymbol?)FindElementEvent(elementType, local);
             if (member is not null)
             {
-                Emit(ctx, nameOffset, name.Length, XamlUsageKind.PropertyAttribute,
-                    XamlUsageConfidence.Exact, member, ctx.Project);
+                await EmitAsync(ctx, nameOffset, name.Length, XamlUsageKind.PropertyAttribute,
+                    XamlUsageConfidence.Exact, member, ctx.Project, ct).ConfigureAwait(false);
                 if (member is IEventSymbol && ctx.ClassType is not null &&
                     TryGetAttributeValueSpan(ctx.Text, nameOffset, name, out var handlerSpan))
                 {
                     var handler = FindHandlerMethod(ctx.ClassType, ctx.Text.ToString(handlerSpan).Trim());
                     if (handler is not null)
                     {
-                        Emit(ctx, handlerSpan.Start, handlerSpan.Length, XamlUsageKind.EventHandler,
-                            XamlUsageConfidence.Exact, handler, ctx.Project);
+                        await EmitAsync(ctx, handlerSpan.Start, handlerSpan.Length, XamlUsageKind.EventHandler,
+                            XamlUsageConfidence.Exact, handler, ctx.Project, ct).ConfigureAwait(false);
                     }
                 }
             }
@@ -403,7 +408,7 @@ public sealed class XamlUsageIndex : IXamlUsageSource
 
         if (TryGetAttributeValueSpan(ctx.Text, nameOffset, name, out var valueSpan))
         {
-            await EmitValueMarkupsAsync(ctx, valueSpan, effectiveDataType, ct).ConfigureAwait(false);
+            await EmitValueMarkupsAsync(ctx, valueSpan, effectiveDataType, reader.LookupNamespace, ct).ConfigureAwait(false);
         }
     }
 
@@ -411,43 +416,46 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         ExtractContext ctx,
         TextSpan valueSpan,
         string? effectiveDataType,
+        Func<string, string?> lookupNamespace,
         CancellationToken ct)
     {
         var value = ctx.Text.ToString(valueSpan);
-        if (value.Length == 0 || value[0] != '{')
+        if (value.Length == 0)
         {
             return;
         }
 
-        if (TryExtractBinding(value, out var binding) && binding is not null)
+        if (XamlMarkup.TryReadBinding(value, out var binding))
         {
             await EmitBindingAsync(ctx, valueSpan, binding, effectiveDataType, ct).ConfigureAwait(false);
             return;
         }
 
-        if (TryExtractMarkupToken(value, "x:Static", out var staticToken, out var staticOffset))
+        if (XamlMarkup.TryReadMarkupToken(value, "Static", lookupNamespace, out var staticToken))
         {
-            var typePart = StaticTypePart(staticToken);
+            var typePart = StaticTypePart(staticToken.Value);
             if (typePart.Length > 0)
             {
                 var (type, _) = await ResolveTypeTokenAsync(ctx, typePart, ct).ConfigureAwait(false);
                 if (type is not null)
                 {
-                    Emit(ctx, valueSpan.Start + staticOffset, typePart.Length,
-                        XamlUsageKind.MarkupTypeRef, XamlUsageConfidence.Exact, type, ctx.Project);
+                    await EmitAsync(ctx, valueSpan.Start + staticToken.Offset, typePart.Length,
+                        XamlUsageKind.MarkupTypeRef, XamlUsageConfidence.Exact, type, ctx.Project, ct)
+                        .ConfigureAwait(false);
                 }
             }
 
             return;
         }
 
-        if (TryExtractMarkupToken(value, "x:Type", out var typeToken, out var typeOffset))
+        if (XamlMarkup.TryReadMarkupToken(value, "Type", lookupNamespace, out var typeToken))
         {
-            var (type, _) = await ResolveTypeTokenAsync(ctx, typeToken, ct).ConfigureAwait(false);
+            var (type, _) = await ResolveTypeTokenAsync(ctx, typeToken.Value, ct).ConfigureAwait(false);
             if (type is not null)
             {
-                Emit(ctx, valueSpan.Start + typeOffset, typeToken.Length,
-                    XamlUsageKind.MarkupTypeRef, XamlUsageConfidence.Exact, type, ctx.Project);
+                await EmitAsync(ctx, valueSpan.Start + typeToken.Offset, typeToken.Value.Length,
+                    XamlUsageKind.MarkupTypeRef, XamlUsageConfidence.Exact, type, ctx.Project, ct)
+                    .ConfigureAwait(false);
             }
         }
     }
@@ -455,13 +463,13 @@ public sealed class XamlUsageIndex : IXamlUsageSource
     private async Task EmitBindingAsync(
         ExtractContext ctx,
         TextSpan valueSpan,
-        ExtractedBinding binding,
+        XamlMarkup.Binding binding,
         string? effectiveDataType,
         CancellationToken ct)
     {
         ITypeSymbol? contextType = null;
         var contextProject = ctx.Project;
-        if (!binding.ContextFree)
+        if (!binding.HasExplicitSource)
         {
             var (type, project) = effectiveDataType is not null
                 ? await ResolveTypeTokenAsync(ctx, effectiveDataType, ct).ConfigureAwait(false)
@@ -474,8 +482,8 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         {
             if (contextType is not null)
             {
-                Emit(ctx, valueSpan.Start, valueSpan.Length, XamlUsageKind.BindingSegment,
-                    XamlUsageConfidence.Exact, contextType, ctx.Project);
+                await EmitAsync(ctx, valueSpan.Start, valueSpan.Length, XamlUsageKind.BindingSegment,
+                    XamlUsageConfidence.Exact, contextType, ctx.Project, ct).ConfigureAwait(false);
             }
 
             return;
@@ -500,18 +508,30 @@ public sealed class XamlUsageIndex : IXamlUsageSource
                     break;
                 }
 
-                Emit(ctx, spanStart, segment.Length, XamlUsageKind.BindingSegment,
-                    XamlUsageConfidence.Exact, lookup.Member, lookup.Project);
+                await EmitAsync(ctx, spanStart, segment.Length, XamlUsageKind.BindingSegment,
+                    XamlUsageConfidence.Exact, lookup.Member, lookup.Project, ct).ConfigureAwait(false);
                 walkType = lookup.MemberType;
                 walkProject = lookup.Project;
                 continue;
             }
 
-            var (resolved, _) = await _languages
+            var (resolved, resolveError) = await _languages
                 .ResolveByNameAsync(ctx.Session, segment, ctx.ProjectId, ct)
                 .ConfigureAwait(false);
             if (resolved is null)
             {
+                if (resolveError is SymbolAmbiguousError)
+                {
+                    var compilation = await ctx.Session.GetCompilationAsync(ctx.Project.Id, ct).ConfigureAwait(false);
+                    foreach (var candidate in compilation.GetSymbolsWithName(segment, SymbolFilter.Member, ct))
+                    {
+                        if (candidate is IPropertySymbol or IFieldSymbol)
+                        {
+                            await EmitAsync(ctx, spanStart, segment.Length, XamlUsageKind.BindingSegment,
+                                XamlUsageConfidence.Unverified, candidate, ctx.Project, ct).ConfigureAwait(false);
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -521,8 +541,8 @@ public sealed class XamlUsageIndex : IXamlUsageSource
             if (symbol is not null && symbol is not INamedTypeSymbol &&
                 symbol.ContainingSymbol is INamedTypeSymbol)
             {
-                Emit(ctx, spanStart, segment.Length, XamlUsageKind.BindingSegment,
-                    XamlUsageConfidence.Unverified, symbol, ctx.Project);
+                await EmitAsync(ctx, spanStart, segment.Length, XamlUsageKind.BindingSegment,
+                    XamlUsageConfidence.Unverified, symbol, ctx.Project, ct).ConfigureAwait(false);
             }
         }
     }
@@ -532,6 +552,16 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         string token,
         CancellationToken ct)
     {
+        var (mapped, matchedMapping) = await _documents
+            .ResolveMappedTypeAsync(ctx.Session, token.Trim(), ctx.Xmlns, ctx.ProjectId, ct)
+            .ConfigureAwait(false);
+        if (matchedMapping)
+        {
+            if (mapped is null) return (null, null);
+            var (owner, symbol) = await RoslynLanguageAdapter.SourceOwnerAsync(
+                ctx.Session.Solution, ctx.Project, mapped, ct).ConfigureAwait(false);
+            return (symbol as ITypeSymbol, owner);
+        }
         var clrName = XamlDocumentService.ResolveTypeName(token.Trim(), ctx.Xmlns);
         return await ResolveClrTypeNameAsync(ctx, clrName, ct).ConfigureAwait(false);
     }
@@ -560,16 +590,18 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         return (symbol as ITypeSymbol, project);
     }
 
-    private void Emit(
+    private async Task EmitAsync(
         ExtractContext ctx,
         int start,
         int length,
         XamlUsageKind kind,
         XamlUsageConfidence confidence,
         ISymbol symbol,
-        Project fallbackProject)
+        Project fallbackProject,
+        CancellationToken ct)
     {
-        var normalized = RoslynLanguageAdapter.NormalizePositionSymbol(symbol);
+        var (owner, normalized) = await RoslynLanguageAdapter.SourceOwnerAsync(
+            ctx.Session.Solution, fallbackProject, symbol, ct).ConfigureAwait(false);
         if (normalized is not INamedTypeSymbol && normalized.ContainingSymbol is not INamedTypeSymbol)
         {
             return;
@@ -578,7 +610,11 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         var span = new TextSpan(start, length);
         var (line, column, endLine, endColumn) = SourcePositions.FromLineSpan(
             new FileLinePositionSpan(ctx.Root.Path, ctx.Text.Lines.GetLinePositionSpan(span)));
-        var owner = ProjectForSymbol(ctx.Session, normalized, fallbackProject);
+        var assembly = normalized.ContainingAssembly;
+        var external = assembly is not null &&
+            ctx.Session.Solution.GetProject(assembly, ct) is null &&
+            !normalized.Locations.Any(l => l.IsInSource && l.SourceTree is not null &&
+                ctx.Session.Solution.GetDocument(l.SourceTree) is not null);
         ctx.Usages.Add(new XamlUsagePoint(
             ctx.Root.Path,
             start,
@@ -592,26 +628,10 @@ public sealed class XamlUsageIndex : IXamlUsageSource
             confidence,
             normalized.ToDisplayString(SymbolDisplayFormats.SignatureQualified),
             _roslyn.FormatHandle(owner, normalized),
-            Snippet(ctx.Text, span)));
-    }
-
-    /// <summary>
-    /// The project <c>symbol_resolve</c> would report: the project containing
-    /// the symbol's source declaration, else the searching project (metadata
-    /// symbols resolve identically from any referencing project).
-    /// </summary>
-    private static Project ProjectForSymbol(IWorkspaceSession session, ISymbol symbol, Project fallback)
-    {
-        foreach (var tree in symbol.DeclaringSyntaxReferences.Select(r => r.SyntaxTree))
+            Snippet(ctx.Text, span))
         {
-            var document = session.Solution.GetDocument(tree);
-            if (document is not null)
-            {
-                return document.Project;
-            }
-        }
-
-        return fallback;
+            TargetAssembly = external ? assembly!.Identity.ToString() : null,
+        });
     }
 
     private static bool Covers(XamlUsagePoint point, int line, int column) =>
@@ -676,61 +696,6 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         return offset >= 0;
     }
 
-    /// <summary>A type token is plain (<c>local:Customer</c>) or markup (<c>{x:Type local:Customer}</c>).</summary>
-    private static bool TryExtractTypeToken(string rawValue, out (string Value, int Offset) token)
-    {
-        var trimmed = rawValue.Trim();
-        token = default;
-        if (trimmed.Length == 0)
-        {
-            return false;
-        }
-
-        if (TryExtractMarkupToken(trimmed, "x:Type", out var markup, out var markupOffset))
-        {
-            token = (markup, rawValue.IndexOf('{', StringComparison.Ordinal) + markupOffset);
-            return true;
-        }
-
-        token = (trimmed, rawValue.IndexOf(trimmed, StringComparison.Ordinal));
-        return true;
-    }
-
-    private static bool TryExtractMarkupToken(
-        string value,
-        string keyword,
-        out string token,
-        out int offset)
-    {
-        token = string.Empty;
-        offset = 0;
-        if (!value.StartsWith("{" + keyword, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var i = keyword.Length + 1;
-        while (i < value.Length && value[i] is ' ' or '\t')
-        {
-            i++;
-        }
-
-        var end = i;
-        while (end < value.Length && value[end] is not (' ' or '\t' or '}'))
-        {
-            end++;
-        }
-
-        if (end == i)
-        {
-            return false;
-        }
-
-        token = value[i..end];
-        offset = i;
-        return true;
-    }
-
     /// <summary><c>{x:Static local:Constants.Foo}</c> → the type part <c>local:Constants</c>.</summary>
     private static string StaticTypePart(string token)
     {
@@ -738,69 +703,6 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         var searchFrom = colon < 0 ? 0 : colon + 1;
         var lastDot = token.LastIndexOf('.', token.Length - 1, token.Length - searchFrom);
         return lastDot <= searchFrom ? token : token[..lastDot];
-    }
-
-    private static bool TryExtractBinding(string value, out ExtractedBinding? binding)
-    {
-        binding = null;
-        if (value.Length < 2 || value[0] != '{')
-        {
-            return false;
-        }
-
-        var i = 1;
-        while (i < value.Length && char.IsLetter(value[i]))
-        {
-            i++;
-        }
-
-        if (value[1..i] is not ("Binding" or "CompiledBinding"))
-        {
-            return false;
-        }
-
-        var contextFree =
-            value.Contains("ElementName=", StringComparison.Ordinal) ||
-            value.Contains("RelativeSource=", StringComparison.Ordinal) ||
-            value.Contains("$parent", StringComparison.Ordinal);
-
-        while (i < value.Length && value[i] is ' ' or '\t')
-        {
-            i++;
-        }
-
-        string? path = null;
-        int pathOffset;
-        var close = value.IndexOf('}', i);
-        var limit = close < 0 ? value.Length : close;
-        var pathEq = value.IndexOf("Path=", i, StringComparison.Ordinal);
-        if (pathEq >= 0 && pathEq < limit)
-        {
-            pathOffset = pathEq + "Path=".Length;
-        }
-        else if (i < limit)
-        {
-            pathOffset = i;
-        }
-        else
-        {
-            path = string.Empty;
-            pathOffset = i;
-        }
-
-        if (path is null)
-        {
-            var end = pathOffset;
-            while (end < limit && value[end] is not (' ' or '\t' or ','))
-            {
-                end++;
-            }
-
-            path = value[pathOffset..end];
-        }
-
-        binding = new ExtractedBinding(path, pathOffset, contextFree);
-        return true;
     }
 
     /// <summary>Per-segment (name, offset-in-path) pairs, or null when the path is not a plain member path.</summary>
@@ -901,5 +803,4 @@ public sealed class XamlUsageIndex : IXamlUsageSource
         public Dictionary<(string Prefix, string Local), INamedTypeSymbol?> ElementTypes { get; } = new();
     }
 
-    private sealed record ExtractedBinding(string Path, int PathOffset, bool ContextFree);
 }

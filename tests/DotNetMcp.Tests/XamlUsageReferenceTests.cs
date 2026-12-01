@@ -198,9 +198,9 @@ public class XamlUsageReferenceTests
         {
             [appGuid] =
             [
-                Usage(@"C:\fake-refs\B.axaml", 10, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()"),
-                Usage(@"C:\fake-refs\B.axaml", 20, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()"),
-                Usage(@"C:\fake-refs\B.axaml", 30, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()"),
+                Usage(@"C:\fake-refs\B.axaml", 10, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: libGuid),
+                Usage(@"C:\fake-refs\B.axaml", 20, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: libGuid),
+                Usage(@"C:\fake-refs\B.axaml", 30, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: libGuid),
             ],
         });
         using var session = new WorkspaceSession(loaded, epoch: 1, xamlUsageSource: source);
@@ -253,8 +253,8 @@ public class XamlUsageReferenceTests
         var source = new StubXamlUsageSource(new Dictionary<string, IReadOnlyList<XamlUsagePoint>>
         {
             [libGuid] = [Usage(@"C:\fake-refs\Lib.axaml", 10, 4, libGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name")],
-            [appGuid] = [Usage(@"C:\fake-refs\App.axaml", 10, 4, appGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name")],
-            [outsiderGuid] = [Usage(@"C:\fake-refs\Out.axaml", 10, 4, outsiderGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name")],
+            [appGuid] = [Usage(@"C:\fake-refs\App.axaml", 10, 4, appGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libGuid)],
+            [outsiderGuid] = [Usage(@"C:\fake-refs\Out.axaml", 10, 4, outsiderGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libGuid)],
         });
         using var session = new WorkspaceSession(loaded, epoch: 1, xamlUsageSource: source);
 
@@ -287,7 +287,7 @@ public class XamlUsageReferenceTests
         var source = new StubXamlUsageSource(new Dictionary<string, IReadOnlyList<XamlUsagePoint>>
         {
             [libGuid] = [Usage(shared, 10, 4, libGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name")],
-            [appGuid] = [Usage(shared, 10, 4, appGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name")],
+            [appGuid] = [Usage(shared, 10, 4, appGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libGuid)],
         });
         using var session = new WorkspaceSession(loaded, epoch: 1, xamlUsageSource: source);
 
@@ -309,8 +309,8 @@ public class XamlUsageReferenceTests
         {
             [appGuid] =
             [
-                Usage(@"C:\fake-refs\B.axaml", 10, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()"),
-                Usage(@"C:\fake-refs\B.axaml", 20, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()"),
+                Usage(@"C:\fake-refs\B.axaml", 10, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: libGuid),
+                Usage(@"C:\fake-refs\B.axaml", 20, 4, appGuid, XamlUsageKind.EventHandler, "SampleLib.Widget.Ping()", targetProjectId: libGuid),
             ],
         });
         using var session = new WorkspaceSession(loaded, epoch: 1, xamlUsageSource: source);
@@ -390,12 +390,12 @@ public class XamlUsageReferenceTests
         {
             [firstGuid] =
             [
-                Usage(@"C:\fake-refs\B.axaml", 10, 4, firstGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name"),
-                Usage(@"C:\fake-refs\B.axaml", 20, 4, firstGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name"),
+                Usage(@"C:\fake-refs\B.axaml", 10, 4, firstGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libId.Id.ToString("D")),
+                Usage(@"C:\fake-refs\B.axaml", 20, 4, firstGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libId.Id.ToString("D")),
             ],
             [secondGuid] =
             [
-                Usage(@"C:\fake-refs\A.axaml", 10, 4, secondGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name"),
+                Usage(@"C:\fake-refs\A.axaml", 10, 4, secondGuid, XamlUsageKind.BindingSegment, "SampleLib.Widget.Name", targetProjectId: libId.Id.ToString("D")),
             ],
             [thirdGuid] = [],
         });
@@ -550,7 +550,8 @@ public class XamlUsageReferenceTests
         string projectId,
         XamlUsageKind kind,
         string symbolKey,
-        XamlUsageConfidence confidence = XamlUsageConfidence.Exact) =>
+        XamlUsageConfidence confidence = XamlUsageConfidence.Exact,
+        string? targetProjectId = null) =>
         new(
             path,
             start,
@@ -563,7 +564,7 @@ public class XamlUsageReferenceTests
             kind,
             confidence,
             symbolKey,
-            SymbolHandle.Create(LanguageAdapters.CSharpLanguage, projectId, symbolKey).Format(),
+            SymbolHandle.Create(LanguageAdapters.CSharpLanguage, targetProjectId ?? projectId, symbolKey).Format(),
             string.Empty);
 
     private sealed class StubXamlUsageSource(IReadOnlyDictionary<string, IReadOnlyList<XamlUsagePoint>> byProject)

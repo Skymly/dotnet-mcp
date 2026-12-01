@@ -556,7 +556,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
     private static string SymbolKey(ISymbol symbol) =>
         symbol.ToDisplayString(SymbolDisplayFormats.SignatureQualified);
 
-    private static async Task<(Project Project, ISymbol Symbol)> SourceOwnerAsync(
+    internal static async Task<(Project Project, ISymbol Symbol)> SourceOwnerAsync(
         Solution solution, Project usageProject, ISymbol candidate, CancellationToken cancellationToken)
     {
         var symbol = NormalizePositionSymbol(candidate);

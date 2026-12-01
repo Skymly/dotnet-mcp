@@ -1379,6 +1379,16 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             {
                 public string Title { get; set; } = "";
             }
+
+            public class PageModel
+            {
+                public string Caption { get; set; } = "";
+            }
+
+            public class OtherModel
+            {
+                public string Caption { get; set; } = "";
+            }
             """);
         File.WriteAllText(controlsPath, """
             using System;

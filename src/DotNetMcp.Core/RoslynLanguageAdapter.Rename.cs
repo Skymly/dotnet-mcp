@@ -70,7 +70,7 @@ public sealed partial class RoslynLanguageAdapter
             if (xamlSource is not null &&
                 symbol is IFieldSymbol &&
                 await HasMatchingXNameUsageAsync(
-                        session, project!, symbol, xamlSource, cancellationToken)
+                        session, project!, handle, xamlSource, cancellationToken)
                     .ConfigureAwait(false))
             {
                 return await BuildXNameFieldRenameDraftAsync(
@@ -137,7 +137,7 @@ public sealed partial class RoslynLanguageAdapter
         // (ADR-0005 Amendment 1); Unverified name matches are reported only.
         // Unwired sessions collect nothing and the draft is unchanged.
         var xaml = await CollectXamlRenameAsync(
-                session, symbol!, newName, xamlSource, cancellationToken)
+                session, handle, symbol!, newName, xamlSource, cancellationToken)
             .ConfigureAwait(false);
         var documents = xaml.Slices.Count == 0
             ? slices

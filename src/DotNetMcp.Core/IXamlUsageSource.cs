@@ -61,7 +61,10 @@ public sealed record XamlUsagePoint(
     XamlUsageConfidence Confidence,
     string SymbolKey,
     string Handle,
-    string Snippet);
+    string Snippet)
+{
+    internal string? TargetAssembly { get; init; }
+}
 
 /// <summary>
 /// Core seam (ADR-0006): the XAML usage-point index as a Core-owned abstraction.

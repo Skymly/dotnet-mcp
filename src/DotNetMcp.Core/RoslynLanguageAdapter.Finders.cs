@@ -414,6 +414,7 @@ public sealed partial class RoslynLanguageAdapter
         var (xamlItems, xamlIncomplete) = await CollectXamlReferenceHitsAsync(
                 session,
                 symbol!,
+                handle,
                 xamlSource,
                 documents,
                 budget,
@@ -460,6 +461,7 @@ public sealed partial class RoslynLanguageAdapter
         var (items, incomplete) = await CollectXamlReferenceHitsAsync(
                 session,
                 symbol,
+                handle,
                 xamlSource,
                 documents,
                 budget,
@@ -496,7 +498,7 @@ public sealed partial class RoslynLanguageAdapter
     /// Stage-1 XAML collection: scoped projects in deterministic ProjectId order,
     /// concatenating each project's index-ordered usage points, filtered to
     /// <see cref="XamlUsageConfidence.Exact"/> matches on the normalized
-    /// signature key, and deduplicated by normalized path/span/kind/target so a
+    /// definition handle, and deduplicated by normalized path/span/kind/target so a
     /// shared or linked XAML document seen through two projects counts once.
     /// The budget check runs at project granularity and may only cut the tail
     /// once more than <paramref name="deliverableFloor"/> items are collected —
@@ -506,6 +508,7 @@ public sealed partial class RoslynLanguageAdapter
     private static async Task<(List<ReferenceLocationItem> Items, bool Incomplete)> CollectXamlReferenceHitsAsync(
         IWorkspaceSession session,
         ISymbol symbol,
+        string handle,
         IXamlUsageSource xamlSource,
         IReadOnlyList<Document> documents,
         TimeSpan budget,
@@ -513,7 +516,7 @@ public sealed partial class RoslynLanguageAdapter
         int deliverableFloor,
         CancellationToken cancellationToken)
     {
-        var targetKey = SymbolKey(NormalizePositionSymbol(symbol));
+        var target = XamlTargetFor(session, handle, symbol, cancellationToken);
         var projectIds = documents
             .Select(static d => d.Project.Id.Id)
             .Distinct()
@@ -538,7 +541,7 @@ public sealed partial class RoslynLanguageAdapter
             foreach (var usage in usages)
             {
                 if (usage.Confidence != XamlUsageConfidence.Exact ||
-                    !string.Equals(usage.SymbolKey, targetKey, StringComparison.Ordinal))
+                    !target.Matches(usage))
                 {
                     continue;
                 }
@@ -554,6 +557,34 @@ public sealed partial class RoslynLanguageAdapter
         }
 
         return (items, incomplete);
+    }
+
+    private readonly record struct XamlTarget(string Handle, string? Assembly, string Signature)
+    {
+        internal bool Matches(XamlUsagePoint usage) =>
+            Assembly is null
+                ? usage.TargetAssembly is null && string.Equals(usage.Handle, Handle, StringComparison.Ordinal)
+                : string.Equals(usage.TargetAssembly, Assembly, StringComparison.Ordinal) &&
+                    string.Equals(usage.SymbolKey, Signature, StringComparison.Ordinal);
+    }
+
+    private static XamlTarget XamlTargetFor(
+        IWorkspaceSession session, string handle, ISymbol symbol,
+        CancellationToken cancellationToken)
+    {
+        var normalized = NormalizePositionSymbol(symbol);
+        var assembly = normalized.ContainingAssembly;
+        var external = assembly is not null &&
+            session.Solution.GetProject(assembly, cancellationToken) is null &&
+            !normalized.Locations.Any(l => l.IsInSource && l.SourceTree is not null &&
+                session.Solution.GetDocument(l.SourceTree) is not null);
+        var canonicalHandle = SymbolHandle.TryParse(handle, out var parsed, out _)
+            ? parsed!.Format()
+            : handle;
+        return new XamlTarget(
+            canonicalHandle,
+            external ? assembly!.Identity.ToString() : null,
+            SymbolKey(normalized));
     }
 
     private static ReferenceLocationItem ToXamlReferenceItem(XamlUsagePoint usage) =>
@@ -759,7 +790,7 @@ public sealed partial class RoslynLanguageAdapter
         return (new ImplementationItem(success.Handle, success.Summary, locations), null);
     }
 
-    private static Project ProjectForSymbol(
+    internal static Project ProjectForSymbol(
         Solution solution, ISymbol symbol, Project fallback, CancellationToken cancellationToken = default)
     {
         var source = symbol.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null);
