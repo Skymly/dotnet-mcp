@@ -6,6 +6,68 @@ namespace DotNetMcp.Tests;
 public class CompilationLruTests
 {
     [Fact]
+    public async Task sole_cancelled_waiter_does_not_prevent_completion_or_eviction()
+    {
+        using var workspace = CreateWorkspace(out var project);
+        var other = workspace.AddProject("Other", LanguageNames.CSharp);
+        var lru = new CompilationLru(1);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expected = await project.GetCompilationAsync();
+        Assert.NotNull(expected);
+        async Task<Compilation> Factory(Project _, CancellationToken ct)
+        {
+            Assert.False(ct.CanBeCanceled);
+            started.SetResult();
+            await release.Task;
+            return expected!;
+        }
+        using var caller = new CancellationTokenSource();
+        var pending = lru.GetOrAddAsync(project, Factory, caller.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        release.SetResult();
+        Assert.True(SpinWait.SpinUntil(() => lru.TryGet(project.Id, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(lru.TryGet(project.Id, out var cached));
+        Assert.Same(expected, cached);
+        var otherCompilation = await lru.GetOrAddAsync(other, async (p, ct) =>
+            (await p.GetCompilationAsync(ct))!);
+        Assert.NotNull(otherCompilation);
+        Assert.Equal(1, lru.Evictions);
+        Assert.False(lru.TryGet(project.Id, out _));
+        Assert.True(lru.TryGet(other.Id, out _));
+    }
+
+    [Fact]
+    public async Task failed_factory_removes_inflight_and_next_request_retries()
+    {
+        using var workspace = CreateWorkspace(out var project);
+        var lru = new CompilationLru(1);
+        var gate = new TaskCompletionSource<Compilation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        Task<Compilation> Failing(Project _, CancellationToken __)
+        {
+            Interlocked.Increment(ref calls);
+            return gate.Task;
+        }
+        var first = lru.GetOrAddAsync(project, Failing);
+        var second = lru.GetOrAddAsync(project, Failing);
+        gate.SetException(new InvalidOperationException("ordinary compile failure"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => second);
+        Assert.Equal(1, calls);
+        var result = await lru.GetOrAddAsync(project, async (p, ct) =>
+        {
+            Interlocked.Increment(ref calls);
+            return (await p.GetCompilationAsync(ct))!;
+        });
+        Assert.Equal(2, calls);
+        Assert.True(lru.TryGet(project.Id, out var cached));
+        Assert.Same(result, cached);
+    }
+
+    [Fact]
     public async Task concurrent_get_or_add_same_project_runs_one_factory()
     {
         using var workspace = CreateWorkspace(out var project);

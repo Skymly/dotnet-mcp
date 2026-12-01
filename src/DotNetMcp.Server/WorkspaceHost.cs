@@ -241,8 +241,8 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     {
         _epoch++;
         _generatorRunCache.Clear();
-        _findHitCache.Clear();
-        _xamlUsageCache.Clear();
+        _findHitCache.AdvanceTo(_epoch);
+        _xamlUsageCache.AdvanceTo(_epoch);
         _generators?.DiscardListCacheExceptEpoch(_epoch);
         CancelWarmUnlocked();
         // Replace the instance so in-flight sessions keep the previous epoch's compilations.
