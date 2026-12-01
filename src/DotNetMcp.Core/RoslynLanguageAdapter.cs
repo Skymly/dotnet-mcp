@@ -617,7 +617,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             return InteropKinds.None;
         }
 
-        if (type.IsComImport || HasInteropAttribute(type, "System.Runtime.InteropServices.ComImportAttribute"))
+        if (type.IsComImport)
         {
             return InteropKinds.ComImport;
         }
@@ -632,11 +632,9 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         {
             foreach (var attr in assembly.GetAttributes())
             {
-                var name = attr.AttributeClass?.ToDisplayString() ?? attr.AttributeClass?.Name;
+                var name = attr.AttributeClass?.ToDisplayString(SymbolDisplayFormats.SignatureQualified);
                 if (name is "System.Runtime.InteropServices.ImportedFromTypeLibAttribute"
-                    or "ImportedFromTypeLibAttribute"
-                    or "System.Runtime.InteropServices.PrimaryInteropAssemblyAttribute"
-                    or "PrimaryInteropAssemblyAttribute")
+                    or "System.Runtime.InteropServices.PrimaryInteropAssemblyAttribute")
                 {
                     return InteropKinds.ComInteropWrapper;
                 }
@@ -648,8 +646,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
     private static bool HasInteropAttribute(ISymbol symbol, string metadataName) =>
         symbol.GetAttributes().Any(a =>
-            string.Equals(a.AttributeClass?.ToDisplayString(), metadataName, StringComparison.Ordinal) ||
-            string.Equals(a.AttributeClass?.Name, metadataName.Split('.')[^1], StringComparison.Ordinal));
+            string.Equals(a.AttributeClass?.ToDisplayString(SymbolDisplayFormats.SignatureQualified), metadataName, StringComparison.Ordinal));
 
     public static string LanguageToken(string roslynLanguage) => roslynLanguage switch
     {

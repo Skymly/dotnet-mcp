@@ -116,6 +116,23 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             LanguageNames.CSharp,
             filePath: projectFilePath));
         solution = solution.AddDocument(hostDoc, "ComLib.cs", SourceText.From(hostSource), filePath: Path.Combine(projectDir, "ComLib.cs"));
+        solution = solution.AddDocument(
+            DocumentId.CreateNewId(hostId),
+            "Impostor.cs",
+            SourceText.From("""
+                [assembly: Impostor.ImportedFromTypeLib]
+                [assembly: Impostor.PrimaryInteropAssembly]
+                namespace Impostor;
+                public sealed class ComImportAttribute : System.Attribute { }
+                public sealed class TypeIdentifierAttribute : System.Attribute { }
+                public sealed class ImportedFromTypeLibAttribute : System.Attribute { }
+                public sealed class PrimaryInteropAssemblyAttribute : System.Attribute { }
+                [ComImport]
+                public sealed class Plain { }
+                [TypeIdentifier]
+                public sealed class PlainTypeIdentifier { }
+                """),
+            filePath: Path.Combine(projectDir, "Impostor.cs"));
         solution = solution.WithProjectCompilationOptions(hostId, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         foreach (var metadata in refs)
         {
@@ -3393,4 +3410,3 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
         return solution;
     }
 }
-
