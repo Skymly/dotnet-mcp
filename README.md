@@ -34,6 +34,7 @@ Trusted roots are **required**. The process working directory is never an implic
 On Windows, separate multiple roots with `;`. You can also set `DOTNET_MCP_TRUSTED_ROOTS`. When both are set, startup uses their union; neither replaces the other. `--roots=path` is the same as `--roots path`; an empty value is rejected. A missing or empty roots configuration exits with code 1 and writes one JSON object to stderr (`error`, `message`, `suggestedAction`) instead of a stack trace.
 
 `Skymly.DotNetMcp` is published on NuGet. `dnx` is the preferred install. A source build or a local pack works too.
+When installing from the MCP Registry, provide `DOTNET_MCP_TRUSTED_ROOTS` explicitly as the absolute directories you trust, separated by `;` on Windows or `:` on Unix. There is no default workspace root.
 
 ```bash
 dnx Skymly.DotNetMcp --yes -- --roots /path/to/repo
