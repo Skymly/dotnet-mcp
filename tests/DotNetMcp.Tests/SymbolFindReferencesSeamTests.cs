@@ -1,10 +1,15 @@
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class SymbolFindReferencesSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public SymbolFindReferencesSeamTests(ITestOutputHelper output) => _output = output;
+
     [Fact]
     public async Task symbol_find_references_default_scope_includes_dependents()
     {
@@ -266,11 +271,26 @@ public class SymbolFindReferencesSeamTests
                 new Dictionary<string, object?> { ["handle"] = handle });
             Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
             var body = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(result);
-            Assert.NotEmpty(body.Items);
-            Assert.Contains(
-                body.Items,
-                i => (i.FilePath ?? string.Empty).Contains(".g.cs", StringComparison.OrdinalIgnoreCase)
-                     || (i.FilePath ?? string.Empty).Contains("CustomMarker", StringComparison.OrdinalIgnoreCase));
+            Assert.False(body.Truncated);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            var project = Assert.Single(session!.Solution.Projects);
+            var generated = Assert.Single(await project.GetSourceGeneratedDocumentsAsync(),
+                document => document.Name == "CustomGenerator.Marker.g.cs");
+            var text = (await generated.GetTextAsync()).ToString();
+            const string use = "public static string Use() => CustomMarker.Who;";
+            var useLine = text.IndexOf(use, StringComparison.Ordinal);
+            Assert.True(useLine >= 0);
+            var useStart = useLine + use.IndexOf("CustomMarker", StringComparison.Ordinal);
+            var declarationStart = text.IndexOf("class CustomMarker", StringComparison.Ordinal) + "class ".Length;
+            var reference = Assert.Single(body.Items, item =>
+                item.Kind == "Reference" && item.FilePath == generated.FilePath &&
+                item.Start == useStart && item.Length == "CustomMarker".Length);
+            var definition = Assert.Single(body.Items, item =>
+                item.Kind == "Definition" && item.FilePath == generated.FilePath &&
+                item.Start == declarationStart && item.Length == "CustomMarker".Length);
+            _output.WriteLine($"{reference.FilePath}: {reference.Kind} start={reference.Start} length={reference.Length}; " +
+                $"{definition.Kind} start={definition.Start} length={definition.Length}");
+            Assert.NotEqual(declarationStart, useStart);
         }
         finally
         {

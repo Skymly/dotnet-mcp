@@ -1,4 +1,5 @@
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
@@ -9,6 +10,10 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class GenerationTriggerFixtureTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public GenerationTriggerFixtureTests(ITestOutputHelper output) => _output = output;
+
     private static string ProjectPath => Path.Combine(
         MsBuildWorkspaceIntegrationTests.IsolatedFixtureRoot("GenerationTriggers"), "GenerationTriggers.csproj");
 
@@ -88,6 +93,23 @@ public class GenerationTriggerFixtureTests
         Assert.Equal("JsonSerializable(typeof(Poco))", SpanOf(trigger));
         Assert.EndsWith("JsonContext.cs", trigger.Path, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(".AppJsonContext", trigger.Handle!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task stj_multiple_types_point_to_their_own_jsonserializable_attributes()
+    {
+        await using var fx = await OpenAsync();
+        var body = await AttributionAsync(fx, "TriggerApp.MultipleJsonContext");
+        var alpha = AssertTrigger(body.Members, "TriggerApp.MultipleJsonContext.Alpha");
+        var beta = AssertTrigger(body.Members, "TriggerApp.MultipleJsonContext.BetaInfo");
+        _output.WriteLine($"Alpha {alpha.Path} start={alpha.Start} length={alpha.Length}");
+        _output.WriteLine($"Beta {beta.Path} start={beta.Start} length={beta.Length}");
+        Assert.Equal(("Attribute", "Exact", "JsonSerializable"), (alpha.Kind, alpha.Confidence, alpha.Detail));
+        Assert.Equal(("Attribute", "Exact", "JsonSerializable"), (beta.Kind, beta.Confidence, beta.Detail));
+        Assert.Equal("JsonSerializable(typeof(Alpha))", SpanOf(alpha));
+        Assert.Equal("JsonSerializable(typeof(Beta), TypeInfoPropertyName = \"BetaInfo\")", SpanOf(beta));
+        Assert.NotEqual(alpha.Start, beta.Start);
+        Assert.Equal(alpha.Path, beta.Path);
     }
 
     [Fact]
