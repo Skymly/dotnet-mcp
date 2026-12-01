@@ -1,9 +1,134 @@
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace DotNetMcp.Tests;
 
 public class DiagnosticFixSeamTests
 {
+    [Fact]
+    public async Task document_fix_all_preview_and_apply_resolve_list_and_leave_unrelated_diagnostic()
+    {
+        var root = CreateTempDir("document-fix-all");
+        var projectDir = Path.Combine(root, "lib");
+        var solution = Path.Combine(root, "App.slnx");
+        var path = Path.Combine(projectDir, "Broken.cs");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]), FakeSolutionLoader.ImmediateWithDocumentFixAllRemainderOnDisk(projectDir));
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var before = await File.ReadAllBytesAsync(path);
+            var projectId = await FirstProjectIdAsync(fx);
+            var diagnostics = (await ProjectDiagnosticsAsync(fx, projectId)).Items;
+            Assert.Equal(3, diagnostics.Count(item => item.Id == "CS0246"));
+            var occurrence = diagnostics.First(item =>
+                item.Id == "CS0246" && item.Message.Contains("List", StringComparison.Ordinal));
+            var preview = await PreviewWorkingFixAsync(fx, occurrence, scope: "document");
+            Assert.Equal(before, await File.ReadAllBytesAsync(path));
+            var slice = Assert.Single(preview.Documents);
+            Assert.Equal(path, slice.Path);
+            var apply = await fx.Client.CallToolAsync(
+                "diagnostics_apply_fix", new Dictionary<string, object?> { ["previewId"] = preview.PreviewId });
+            Assert.True(apply.IsError is not true, InProcessMcpFixture.TextOf(apply));
+            var written = InProcessMcpFixture.Deserialize<DiagnosticsApplyFixResultDto>(apply);
+            Assert.Equal(path, Assert.Single(written.WrittenPaths));
+            Assert.Equal(slice.NewText, await File.ReadAllTextAsync(path));
+            var remaining = (await ProjectDiagnosticsAsync(fx, projectId)).Items.Where(item => item.Id == "CS0246").ToArray();
+            Assert.Contains("MissingWidget", Assert.Single(remaining).Message, StringComparison.Ordinal);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            using (session)
+            {
+                var project = Assert.Single(session!.Solution.Projects);
+                var document = Assert.Single(project.Documents);
+                var tree = await document.GetSyntaxTreeAsync();
+                var compilation = await project.GetCompilationAsync();
+                var model = compilation!.GetSemanticModel(tree!);
+                var uses = (await tree!.GetRootAsync()).DescendantNodes().OfType<GenericNameSyntax>()
+                    .Where(name => name.Identifier.ValueText == "List").ToArray();
+                Assert.Equal(2, uses.Length);
+                foreach (var use in uses)
+                {
+                    var type = Assert.IsAssignableFrom<INamedTypeSymbol>(model.GetTypeInfo(use).Type);
+                    Assert.Equal("System.Collections.Generic.List<T>", type.OriginalDefinition.ToDisplayString());
+                }
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [LinuxFact]
+    public async Task case_sensitive_fix_locator_keeps_distinct_files_at_same_coordinates()
+    {
+        var root = Path.Combine("/tmp", "dotnet-mcp-case-fix-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var projectDir = Path.Combine(root, "lib");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]),
+                FakeSolutionLoader.ImmediateWithCaseSensitiveFixPathsOnDisk(projectDir));
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var lower = Path.Combine(projectDir, "case.cs");
+            var upper = Path.Combine(projectDir, "Case.cs");
+            Assert.NotEqual(await File.ReadAllBytesAsync(lower), await File.ReadAllBytesAsync(upper));
+            Assert.NotEqual(await InodeAsync(lower), await InodeAsync(upper));
+            var projectId = await FirstProjectIdAsync(fx);
+            var diagnostics = (await ProjectDiagnosticsAsync(fx, projectId)).Items;
+            var lowerDiagnostic = Assert.Single(diagnostics, d => d.Id == "CS0246" && d.FilePath == lower);
+            var upperDiagnostic = Assert.Single(diagnostics, d => d.Id == "CS0246" && d.FilePath == upper);
+            Assert.Equal(lowerDiagnostic.Line, upperDiagnostic.Line);
+            Assert.Equal(lowerDiagnostic.Column, upperDiagnostic.Column);
+            var lowerArgs = Locator(lowerDiagnostic);
+            lowerArgs.Remove("endLine");
+            lowerArgs.Remove("endColumn");
+            var lowerResult = await fx.Client.CallToolAsync("diagnostics_list_fixes", lowerArgs);
+            Assert.True(lowerResult.IsError is not true, InProcessMcpFixture.TextOf(lowerResult));
+            var lowerItems = InProcessMcpFixture.Deserialize<DiagnosticsListFixesResultDto>(lowerResult).Items;
+            var fix = Assert.Single(lowerItems, i => i.Title.Contains("using System.Collections.Generic", StringComparison.Ordinal));
+            var upperArgs = Locator(upperDiagnostic);
+            upperArgs.Remove("endLine");
+            upperArgs.Remove("endColumn");
+            var upperResult = await fx.Client.CallToolAsync("diagnostics_list_fixes", upperArgs);
+            Assert.True(upperResult.IsError is not true, InProcessMcpFixture.TextOf(upperResult));
+            var upperItems = InProcessMcpFixture.Deserialize<DiagnosticsListFixesResultDto>(upperResult).Items;
+            Assert.DoesNotContain(upperItems, i => i.Title.Contains("System.Collections.Generic", StringComparison.Ordinal));
+            lowerArgs["fixIndex"] = fix.FixIndex;
+            lowerArgs["actionId"] = fix.ActionId;
+            var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", lowerArgs);
+            Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
+            var document = Assert.Single(InProcessMcpFixture.Deserialize<DiagnosticsPreviewFixResultDto>(preview).Documents);
+            Assert.Equal(lower, document.Path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static async Task<string> InodeAsync(string path)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo("stat")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            ArgumentList = { "-c", "%d:%i", path }
+        };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+        return output.Trim();
+    }
+
     [Fact]
     public async Task list_fixes_returns_first_party_actions_for_missing_using()
     {
@@ -291,6 +416,7 @@ public class DiagnosticFixSeamTests
         {
             var args = Locator(occurrence);
             args["fixIndex"] = item.FixIndex;
+            args["actionId"] = item.ActionId;
             args["scope"] = scope;
             var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", args);
             if (preview.IsError is true)

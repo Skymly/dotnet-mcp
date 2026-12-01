@@ -12,7 +12,6 @@ public sealed class CodeRefactoringService
 {
     private readonly LanguageAdapters _languages;
     private readonly RoslynLanguageAdapter _roslyn;
-    private readonly ActionIndexLedger _listedEpochs = new();
 
     public CodeRefactoringService(LanguageAdapters languages, RoslynLanguageAdapter roslyn)
     {
@@ -33,9 +32,10 @@ public sealed class CodeRefactoringService
 
         var actions = await CollectActionsAsync(document!, span, cancellationToken).ConfigureAwait(false);
         var items = actions
-            .Select((action, index) => new CodeRefactoringItem(index, action.Title, action.EquivalenceKey))
+            .Select((action, index) => new CodeRefactoringItem(
+                index, ActionReceipt.Create(session.Epoch, "refactoring", handle, index, action),
+                action.Action.Title, action.Action.EquivalenceKey))
             .ToArray();
-        _listedEpochs.Remember(handle, session.Epoch);
         return (new CodeRefactoringListSuccess(items), null);
     }
 
@@ -43,19 +43,13 @@ public sealed class CodeRefactoringService
         IWorkspaceSession session,
         string handle,
         int refactoringIndex,
+        string? actionId,
         CancellationToken cancellationToken = default)
     {
         var (document, span, error) = await ResolveAnchorAsync(session, handle, cancellationToken).ConfigureAwait(false);
         if (error is not null)
         {
             return (null, error);
-        }
-
-        if (_listedEpochs.SnapshotMoved(handle, session.Epoch))
-        {
-            return (null, new RefactoringListEpochMismatchError(
-                $"refactoringIndex {refactoringIndex} was listed at a different workspace epoch than {session.Epoch}.",
-                "Call symbol_list_refactorings again and pass a refactoringIndex from that list."));
         }
 
         var actions = await CollectActionsAsync(document!, span, cancellationToken).ConfigureAwait(false);
@@ -66,7 +60,15 @@ public sealed class CodeRefactoringService
                 "Call symbol_list_refactorings and pass a refactoringIndex from that list."));
         }
 
-        var chosen = actions[refactoringIndex];
+        var selected = actions[refactoringIndex];
+        var expected = ActionReceipt.Create(session.Epoch, "refactoring", handle, refactoringIndex, selected);
+        if (!string.Equals(actionId, expected, StringComparison.Ordinal))
+        {
+            return (null, new RefactoringListEpochMismatchError(
+                "The actionId does not match this refactoring at the current workspace epoch.",
+                "Call symbol_list_refactorings again and pass the refactoringIndex and actionId from the same row."));
+        }
+        var chosen = selected.Action;
         var applied = await CodeActionDocuments.ApplyActionAsync(chosen, cancellationToken).ConfigureAwait(false);
         if (applied.ProviderExceptionType is not null)
         {
@@ -166,13 +168,13 @@ public sealed class CodeRefactoringService
         return (document, location.SourceSpan, null);
     }
 
-    private static async Task<IReadOnlyList<CodeAction>> CollectActionsAsync(
+    private static async Task<IReadOnlyList<CollectedCodeAction>> CollectActionsAsync(
         Document document,
         TextSpan span,
         CancellationToken cancellationToken)
     {
         var providers = CodeActionDocuments.GetProviders<CodeRefactoringProvider>(document.Project.Language);
-        var actions = new List<CodeAction>();
+        var actions = new List<CollectedCodeAction>();
         foreach (var provider in providers)
         {
             try
@@ -180,9 +182,14 @@ public sealed class CodeRefactoringService
                 var context = new CodeRefactoringContext(
                     document,
                     span,
-                    action => actions.AddRange(CodeActionDocuments.Flatten(action)),
+                    action => actions.AddRange(CodeActionDocuments.Flatten(action).Select(flat =>
+                        new CollectedCodeAction(CollectedCodeAction.ProviderId(provider), flat))),
                     cancellationToken);
                 await provider.ComputeRefactoringsAsync(context).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception)
             {
@@ -191,21 +198,11 @@ public sealed class CodeRefactoringService
         }
 
         return actions
-            .OrderBy(static a => a.Title, StringComparer.Ordinal)
-            .ThenBy(static a => a.EquivalenceKey ?? string.Empty, StringComparer.Ordinal)
+            .OrderBy(static a => a.Action.Title, StringComparer.Ordinal)
+            .ThenBy(static a => a.Action.EquivalenceKey ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(static a => a.Provider, StringComparer.Ordinal)
             .ToArray();
     }
 
-    private static bool PathsEqual(string? left, string? right)
-    {
-        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
-        {
-            return false;
-        }
-
-        return string.Equals(
-            Path.GetFullPath(left),
-            Path.GetFullPath(right),
-            StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool PathsEqual(string? left, string? right) => PositionPaths.Equal(left, right);
 }

@@ -261,7 +261,8 @@ public class CodeRefactoringSeamTests
                 new Dictionary<string, object?>
                 {
                     ["handle"] = handle,
-                    ["refactoringIndex"] = item.RefactoringIndex
+                    ["refactoringIndex"] = item.RefactoringIndex,
+                    ["actionId"] = item.ActionId
                 });
             if (preview.IsError is true)
             {

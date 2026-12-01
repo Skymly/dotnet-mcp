@@ -352,6 +352,7 @@ public class UnifiedPositionSeamTests
 
                 var previewArgs = DiagnosticFixSeamTests.Locator(row);
                 previewArgs["fixIndex"] = listed.Items[0].FixIndex;
+                previewArgs["actionId"] = listed.Items[0].ActionId;
                 var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", previewArgs);
                 Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
                 previewed = true;
@@ -408,6 +409,7 @@ public class UnifiedPositionSeamTests
 
                 var previewArgs = DiagnosticFixSeamTests.Locator(row);
                 previewArgs["fixIndex"] = listed.Items[0].FixIndex;
+                previewArgs["actionId"] = listed.Items[0].ActionId;
                 var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", previewArgs);
                 Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
             }

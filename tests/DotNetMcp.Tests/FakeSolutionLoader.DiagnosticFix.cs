@@ -20,6 +20,42 @@ public sealed partial class FakeSolutionLoader
     public static FakeSolutionLoader ImmediateWithFixAllMismatchedKeyOnDisk(string projectDir) =>
         new(TimeSpan.Zero, () => CreateFixAllMismatchedKeyLoadedOnDisk(projectDir));
 
+    public static FakeSolutionLoader ImmediateWithDocumentFixAllRemainderOnDisk(string projectDir) =>
+        new(TimeSpan.Zero, () =>
+        {
+            Directory.CreateDirectory(projectDir);
+            var projectPath = Path.Combine(projectDir, "FixApp.csproj");
+            var documentPath = Path.Combine(projectDir, "Broken.cs");
+            File.WriteAllText(projectPath, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+            File.WriteAllText(documentPath, """
+                namespace FixApp;
+                public class Broken
+                {
+                    public List<int> First = null!;
+                    public List<int> Second = null!;
+                    public MissingWidget Other = null!;
+                }
+                """);
+            return CreateOnDiskProject(projectDir, projectPath, "FixApp", LanguageNames.CSharp,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
+                ("Broken.cs", documentPath), "Failed to create document Fix all fixture.");
+        });
+
+    public static FakeSolutionLoader ImmediateWithCaseSensitiveFixPathsOnDisk(string projectDir) =>
+        new(TimeSpan.Zero, () =>
+        {
+            Directory.CreateDirectory(projectDir);
+            var projectPath = Path.Combine(projectDir, "CaseApp.csproj");
+            var lower = Path.Combine(projectDir, "case.cs");
+            var upper = Path.Combine(projectDir, "Case.cs");
+            File.WriteAllText(projectPath, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+            File.WriteAllText(lower, "namespace CaseApp;\npublic class Lower { public List<int> Value; }\n");
+            File.WriteAllText(upper, "namespace CaseApp;\npublic class Upper { public MissingWidget<int> Value; }\n");
+            return CreateOnDiskProject(projectDir, projectPath, "CaseApp", LanguageNames.CSharp,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
+                "Failed to create case-sensitive fix fixture.", ("case.cs", lower), ("Case.cs", upper));
+        });
+
     public static LoadedSolution CreateMissingUsingLoadedOnDisk(string projectDir)
     {
         Directory.CreateDirectory(projectDir);

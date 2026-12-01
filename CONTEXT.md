@@ -110,7 +110,7 @@ _Avoid_: treating dynamic as SymbolAttribution
 _Avoid_: 0-based columns, startCharacter-style per-tool field names, `#line`-mapped locations
 
 **Diagnostic fix**:
-针对一条 `project_diagnostics` 出现的、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeFixProvider 提供的修复动作，不含项目分析器程序集。`fixIndex` 只对列出时的 Epoch 有效。
+针对一条 `project_diagnostics` 出现的、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeFixProvider 提供的修复动作，不含项目分析器程序集。预览须同时提供同一列表行的 `fixIndex` 和 `actionId`，以证明选择仍属于当前 Epoch 和诊断。
 _Avoid_: invented patch, generic apply_edit, analyzer downloaded just-in-time, reusing fixIndex after Epoch advances
 
 **Fix preview**:
@@ -118,11 +118,11 @@ _Avoid_: invented patch, generic apply_edit, analyzer downloaded just-in-time, r
 _Avoid_: applying a CodeFix without preview
 
 **Fix equivalence key**:
-Roslyn CodeAction.EquivalenceKey，用于把同一文档或同一项目内的等价诊断收成一次 Fix all。
+Roslyn CodeAction.EquivalenceKey，用于把同一文档或同一项目内的等价诊断收成一次 Fix all；等价性仅在所选 provider 内成立。
 _Avoid_: fix-all-in-solution
 
 **Code Refactoring**:
-针对手写符号标识符处、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeRefactoringProvider 提供的命名写操作，不含项目分析器程序集；与 Diagnostic fix 正交（无诊断定位）。`refactoringIndex` 只对列出时的 Epoch 有效。
+针对手写符号标识符处、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeRefactoringProvider 提供的命名写操作，不含项目分析器程序集；与 Diagnostic fix 正交（无诊断定位）。预览须同时提供同一列表行的 `refactoringIndex` 和 `actionId`，以证明选择仍属于当前 Epoch 和符号。
 _Avoid_: invented patch, extract method selection, change-signature UI, generic apply_edit, reusing refactoringIndex after Epoch advances
 
 **Refactoring preview**:

@@ -96,7 +96,7 @@ For agent setup, [`docs/agent-guidance.md`](docs/agent-guidance.md) holds a copy
 | Project | `project_diagnostics` · `project_list_generators` · `project_list_generated_sources` · `project_list_generator_diagnostics` · `project_list_dynamic_invocations` |
 | XAML | `xaml_resolve_class` · `xaml_list_xmlns` · `xaml_resolve_name` · `xaml_resolve_binding` · `xaml_diagnostics` |
 
-`diagnostics_list_fixes` and `symbol_list_refactorings` return `epoch`. `fixIndex` and `refactoringIndex` are valid only for that epoch. After it advances, preview fails with `FixListEpochMismatch` or `RefactoringListEpochMismatch` instead of selecting another action.
+`diagnostics_list_fixes` and `symbol_list_refactorings` return `epoch` and an `actionId` for each row. Preview requires both the row's index (`fixIndex` or `refactoringIndex`) and its `actionId`. After the epoch advances or the selection changes, preview fails with `FixListEpochMismatch` or `RefactoringListEpochMismatch` instead of selecting another action.
 
 If a code-action provider throws, `diagnostics_preview_fix` and `symbol_preview_refactoring` still return `FixApplyFailed` or `RefactoringApplyFailed`, but the message says the provider threw. That is not the same as a fix that produced no handwritten change. Fix all stops with `FixApplyFailed` instead of skipping that occurrence.
 

@@ -580,6 +580,7 @@ public sealed record SymbolApplyRenameResultDto
 public sealed record DiagnosticFixItemDto
 {
     public required int FixIndex { get; init; }
+    public required string ActionId { get; init; }
     public required string Title { get; init; }
     public string? EquivalenceKey { get; init; }
 }
@@ -635,6 +636,7 @@ public sealed record DiagnosticsApplyFixResultDto
 public sealed record CodeRefactoringItemDto
 {
     public required int RefactoringIndex { get; init; }
+    public required string ActionId { get; init; }
     public required string Title { get; init; }
     public string? EquivalenceKey { get; init; }
 }
