@@ -236,25 +236,29 @@ internal static class WorkspacePrep
     {
         var start = new ProcessStartInfo("dotnet")
         {
-            WorkingDirectory = Path.GetDirectoryName(path)!,
+            // Use the benchmark checkout's global.json, not the temporary fixture's ancestors.
+            WorkingDirectory = AppContext.BaseDirectory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        foreach (var key in new[] { "MSBUILD_EXE_PATH", "MSBuildSDKsPath", "MSBuildExtensionsPath" })
+            start.Environment.Remove(key);
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         start.ArgumentList.Add("restore");
         start.ArgumentList.Add(path);
+        start.ArgumentList.Add("-maxcpucount:1");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to launch dotnet restore.");
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.WaitForExitAsync().WaitAsync(timeout).ConfigureAwait(false);
+            await Task.WhenAll(process.WaitForExitAsync(), stdout, stderr).WaitAsync(timeout).ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        catch (TimeoutException ex)
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
-            throw;
+            throw new TimeoutException($"Fixture restore did not finish and close output within {timeout}: {path}", ex);
         }
         var output = (await stdout.ConfigureAwait(false)) + (await stderr.ConfigureAwait(false));
         if (process.ExitCode != 0) throw new InvalidOperationException($"Fixture restore failed ({process.ExitCode}): {output}");

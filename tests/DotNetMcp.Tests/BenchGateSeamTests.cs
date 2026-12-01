@@ -42,8 +42,9 @@ public class BenchGateSeamTests
             FixturePaths.CopySource(Path.Combine(FixturePaths.Root, "SampleFilter"), fixture);
             await using var host = new McpBenchHost([root.FullName]);
             var runner = CreateRunner();
+            MsBuildBootstrap.EnsureRegistered();
             var workspace = await runner.OpenWorkspaceAsync(host, "Sample", Path.Combine(fixture, "Sample.slnx"), restoreFixture: true);
-            Assert.NotNull(workspace);
+            Assert.True(workspace is not null, string.Join("; ", runner.Report.Workspaces.Select(w => w.Error)));
             var projectId = Assert.Single(workspace.Projects, p => p.Name == "LibA").ProjectId;
             var args = new Dictionary<string, object?> { ["projectId"] = projectId };
             var response = await host.CallAsync("project_list_generators", args);
