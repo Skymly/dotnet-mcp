@@ -1,6 +1,8 @@
 # Spike S2 结论：.slnx 加载与规模实测
 
-验证环境：Roslyn **5.6.0**、`MSBuildLocator` → SDK **10.0.302**（按 `dotnet\sdk` 目录选择；net8 宿主下默认发现可能只露出 8.x）、Windows。基准：`Observables.slnx`（加载后 **190** 个 `ProjectId`，含多 TFM 展开）。原始摘要：[`data/summary.json`](data/summary.json)。Fixture 测试：`dotnet test` 8/8 通过。
+历史验证环境：Roslyn **5.6.0**、`MSBuildLocator` → SDK **10.0.302**、Windows。`Observables.slnx` 加载后有 **190** 个 `ProjectId`（含多 TFM 展开）；原始摘要：[`data/summary.json`](data/summary.json)。当时报告的 8 个测试包括未启用时直接返回的外部测试，不能作为 8 次实际执行的证据。
+
+复跑（2026-12-01）：从 Observables 的已提交版本 `3aefb0f` 导出到干净目录，不计入本机未提交改动。dotnet SDK 10.0.303，spike 自己选择的 MSBuild 为 11.0.100；加载 230 项，报告 20 个 Failure、10 个 Warning。对**实际加载图**的编译记录有 230 个不同项目 ID，不意味着每个项目都能无错构建。[新样本](data/audit-rerun-20261201.json) 保留逐项 ID、测试夹具对照、LRU 顺序与每次原始观察。`Scale!=Full` 实跑 8 项（含新增覆盖回归）；`Scale=Full` 关闭开关时跳过 1 项，开启并指定上述导出后实跑 1 项。
 
 ## 总览推荐
 
@@ -9,7 +11,7 @@
 | `.slnx` | **支持**（Roslyn 5.6.0 稳定包） | Q1–Q2：`OpenSolutionAsync` 成功 |
 | preview 依赖 | **不需要** | 5.6.0 已稳定；`SolutionPersistence` 为传递依赖 |
 | `.slnf` | **v0 自解析支持** | Q3：fixture 解析 + `OpenProjectAsync` |
-| Compilation LRU 默认 | **50**（可配 25–无上限；避免 ≤10） | Q6：cap=10 抖动明显 |
+| Compilation LRU 默认 | **50**（既有推荐值） | Q6 记录了淘汰次数；不能据旧单轮墙钟断定容量 10 本身更慢 |
 | 引用查找默认作用域 | **依赖闭包**；全解决方案 opt-in | Q7：窄作用域会漏位置；全量仍远低于 60s |
 | 软预算 | 见下表 / ADR-0003 | Q4–Q8 |
 
@@ -42,7 +44,7 @@
 
 ### Q4 — 首次加载实测（同一 SDK 10.0.302）
 
-| 场景 | 墙钟 | 峰值 WorkingSet | 文档数 | 失败数 |
+| 场景 | 墙钟 | 加载首尾两次 WorkingSet64 中较大者 | 文档数 | 失败数 |
 |------|------|-----------------|--------|--------|
 | `--cold` 清 bin/obj | ~15.1 s | ~126 MiB | — | 28 |
 | 紧随其后的暖加载 | ~14.2 s | ~127 MiB | 1509 | 28 |
@@ -55,7 +57,7 @@
 ### Q5 — 惰性编译
 
 - 样本 40 项目：`GetCompilationAsync` **p50 ≈ 3 ms，p95 ≈ 143 ms**（SDK 10）。
-- 全量 190 项目连续编译：**~3.0 s**，峰值 WorkingSet **~245 MiB**。
+- 历史编译循环耗时 **~3.0 s**，离散采样最大 WorkingSet **~245 MiB**。旧循环的样本和余项不是同一顺序，未留下访问 ID；不能证明 190 项全部编译过。
 - 对「单次工具调用编译当前项目」：远低于 60 s；全量编译仍建议后台/分批。
 
 ### Q6 — LRU 阈值
@@ -69,7 +71,7 @@
 | 50 | ~12 ms | 51 | ~267 MiB |
 | 无上限 | ~14 ms | 0 | ~268 MiB |
 
-- **≤10 明显抖动**。**推荐默认 50**；配置区间 **25–无上限**。
+- 此历史表固定先测 10 且复用同一 workspace；687 ms 含首轮成本。复跑为每个样本新开 workspace、从空 LRU 起步（加载不计时），同进程各跑正序与逆序，JIT/OS 缓存仍共享。容量 10 两次为 1342.8 / 399.5 ms，均淘汰 101 次；这些数字不能把墙钟差异单独归因于容量。
 
 ### Q7 — 引用查找作用域
 

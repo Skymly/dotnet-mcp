@@ -14,10 +14,13 @@ Issue [#3](https://github.com/Skymly/dotnet-mcp/issues/3) 的测量与结论。�
 cd spikes/s2-scale
 
 # Fixture 接缝测试（常跑）
-dotnet test src/S2.Tests/S2.Tests.csproj --filter "Trait!=Scale"
+dotnet test src/S2.Tests/S2.Tests.csproj --filter "Scale!=Full"
 
 # 全量 Observables 测量（热启动）
 $env:OBSERVABLES_SLNX = "C:\Code\Skymly\Observables\Observables\Observables.slnx"
+$env:RUN_SCALE_TESTS = "1"
+dotnet test src/S2.Tests/S2.Tests.csproj --filter "Scale=Full"
+$env:S2_RESULTS_DIR = "$env:TEMP/s2-current-results"
 dotnet run --project src/S2.Bench -- --mode all
 
 # 冷启动（清理方案下 bin/obj）
