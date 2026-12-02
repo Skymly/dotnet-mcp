@@ -225,7 +225,7 @@ public class AgentGuidanceSeamTests
     {
         var root = Path.Combine(Path.GetTempPath(), $"dotnet-mcp-guidance-{name}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
-        return root;
+        return PathPolicy.Normalize(root);
     }
 
     private static void TryDelete(string root)

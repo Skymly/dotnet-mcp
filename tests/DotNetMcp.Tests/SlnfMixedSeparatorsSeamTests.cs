@@ -38,7 +38,7 @@ public class SlnfMixedSeparatorsSeamTests
                 var list = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
                 Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
                 var loaded = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects);
-                Assert.Equal(projectPath, loaded.FilePath);
+                Assert.Equal(PathPolicy.Normalize(projectPath), loaded.FilePath);
                 paths.Add(loaded.FilePath!);
             }
             Assert.Equal(paths[0], paths[1]);

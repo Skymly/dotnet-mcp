@@ -246,7 +246,8 @@ internal static class WorkspacePrep
             start.Environment.Remove(key);
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         start.ArgumentList.Add("restore");
-        start.ArgumentList.Add(path);
+        // Keep the solution and its ProjectReferences on the same physical path during restore.
+        start.ArgumentList.Add(PathPolicy.Normalize(path));
         start.ArgumentList.Add("-maxcpucount:1");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to launch dotnet restore.");
         var stdout = process.StandardOutput.ReadToEndAsync();

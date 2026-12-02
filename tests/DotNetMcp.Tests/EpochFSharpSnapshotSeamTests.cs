@@ -250,7 +250,7 @@ public class EpochFSharpSnapshotSeamTests
     {
         var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-epoch-fs-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        return dir;
+        return PathPolicy.Normalize(dir);
     }
 
     private static void TryDelete(string dir)

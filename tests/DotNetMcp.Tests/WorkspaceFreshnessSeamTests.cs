@@ -688,7 +688,7 @@ public class WorkspaceFreshnessSeamTests
     {
         var dir = Path.Combine(Path.GetTempPath(), parentName, prefix + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        return dir;
+        return PathPolicy.Normalize(dir);
     }
 
     private static void TryDelete(string dir, Action<string>? delete = null)

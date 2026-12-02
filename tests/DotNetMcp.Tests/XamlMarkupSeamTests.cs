@@ -30,7 +30,7 @@ public class XamlMarkupSeamTests
     [Fact]
     public async Task typed_markup_and_binding_sources_preserve_verified_spans_and_rename_only_the_page_binding()
     {
-        var root = Directory.CreateTempSubdirectory("dotnet-mcp-xaml-markup-").FullName;
+        var root = PathPolicy.Normalize(Directory.CreateTempSubdirectory("dotnet-mcp-xaml-markup-").FullName);
         try
         {
             var solution = Path.Combine(root, "App.slnx");

@@ -239,7 +239,7 @@ public class DynamicInvocationSeamTests
     {
         var path = Path.Combine(Path.GetTempPath(), $"dotnet-mcp-{label}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
-        return path;
+        return PathPolicy.Normalize(path);
     }
 
     private static void TryDelete(string path)
