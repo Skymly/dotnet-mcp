@@ -10,7 +10,9 @@ public class SymbolApplyRenameSeamTests
     [Fact]
     public async Task partial_rollback_error_is_exposed_by_mcp_and_blocks_new_sessions()
     {
-        var root = CreateTempDir("partial");
+        const string writeDetail = "injected-write-detail";
+        const string rollbackDetail = "injected-rollback-detail";
+        var root = CreateTempDir("private-partial");
         var projectDir = Path.Combine(root, "lib");
         var solution = Path.Combine(root, "App.slnx");
         await File.WriteAllTextAsync(solution, "<Solution></Solution>");
@@ -25,9 +27,9 @@ public class SymbolApplyRenameSeamTests
                     Debounce = TimeSpan.Zero,
                     BeforeApplyFinalPathGate = () =>
                     {
-                        if (Interlocked.Increment(ref writes) == 2) throw new IOException("private write detail");
+                        if (Interlocked.Increment(ref writes) == 2) throw new IOException(writeDetail);
                     },
-                    BeforeRollbackWrite = () => throw new IOException("private rollback detail")
+                    BeforeRollbackWrite = () => throw new IOException(rollbackDetail)
                 });
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
             var resolved = await fx.Client.CallToolAsync("symbol_resolve",
@@ -45,7 +47,9 @@ public class SymbolApplyRenameSeamTests
             var error = InProcessMcpFixture.Deserialize<PolicyErrorDto>(apply);
             Assert.Equal(PolicyErrorCodes.WorkspaceEditRollbackIncomplete, error.Error);
             Assert.Equal(new[] { held.Documents[0].Path }, error.AffectedPaths);
-            Assert.DoesNotContain("private", InProcessMcpFixture.TextOf(apply), StringComparison.Ordinal);
+            var errorText = InProcessMcpFixture.TextOf(apply);
+            Assert.DoesNotContain(writeDetail, errorText, StringComparison.Ordinal);
+            Assert.DoesNotContain(rollbackDetail, errorText, StringComparison.Ordinal);
             Assert.DoesNotContain("same previewId", error.SuggestedAction, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(held.Documents[0].NewText, await File.ReadAllTextAsync(held.Documents[0].Path));
             Assert.Equal(held.Documents[1].OldText, await File.ReadAllTextAsync(held.Documents[1].Path));

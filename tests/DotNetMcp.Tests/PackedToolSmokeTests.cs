@@ -98,7 +98,7 @@ public class PackedToolSmokeTests
                 new Dictionary<string, object?>(), cancellationToken: timeout.Token);
             Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
             var listedProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects);
-            Assert.Equal(project, listedProject.FilePath);
+            Assert.Equal(PathPolicy.Normalize(project), listedProject.FilePath);
             Assert.Equal("net10.0", listedProject.TargetFramework);
         }
         finally
