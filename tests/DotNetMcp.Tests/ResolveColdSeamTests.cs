@@ -144,6 +144,8 @@ public class ResolveColdSeamTests
     [InlineData(LanguageNames.CSharp, "MetadataGeneric")]
     [InlineData(LanguageNames.CSharp, "External.MetadataOnlyMarker")]
     [InlineData(LanguageNames.CSharp, "External.MetadataOnlyMarker.UniqueMetaMethod")]
+    [InlineData(LanguageNames.CSharp, "External.MetadataOnlyMarker.get_UniqueMetaProperty")]
+    [InlineData(LanguageNames.CSharp, "External.MetadataOnlyMarker.UniqueMetaProperty.get")]
     public async Task cold_scoped_and_warm_resolve_find_metadata_and_implicit_accessors(string language, string name)
     {
         var root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-resolve-cold-" + Guid.NewGuid().ToString("N"));
@@ -212,6 +214,11 @@ public class ResolveColdSeamTests
                     Assert.Equal("Method", resolved.Summary.Kind);
                     Assert.Equal(language == LanguageNames.CSharp ? "QuerySpecificTitle.get" : "QuerySpecificTitle",
                         resolved.Summary.DisplayName);
+                }
+                else if (name is "External.MetadataOnlyMarker.get_UniqueMetaProperty" or "External.MetadataOnlyMarker.UniqueMetaProperty.get")
+                {
+                    Assert.Equal("Method", resolved.Summary.Kind);
+                    Assert.Equal("UniqueMetaProperty.get", resolved.Summary.DisplayName);
                 }
                 else if (name == "MetadataGeneric")
                 {

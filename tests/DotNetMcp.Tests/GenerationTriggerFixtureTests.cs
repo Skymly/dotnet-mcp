@@ -1,3 +1,4 @@
+using DotNetMcp.Core;
 using DotNetMcp.Server;
 using Xunit.Abstractions;
 
@@ -173,7 +174,10 @@ public class GenerationTriggerFixtureTests
     {
         Assert.True(File.Exists(ProjectPath), ProjectPath);
         var root = Path.GetDirectoryName(ProjectPath)!;
-        var fx = new InProcessMcpFixture(TrustedRoots.Create([root]));
+        // The fixture loads real SDK and Toolkit generators. Its assertions cover attribution.
+        // Separate resolve tests exercise the interactive deadline.
+        var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+            softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = WorkspaceReady.MsBuildTimeout });
         var open = await fx.Client.CallToolAsync(
             "workspace_open", new Dictionary<string, object?> { ["path"] = ProjectPath });
         Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));

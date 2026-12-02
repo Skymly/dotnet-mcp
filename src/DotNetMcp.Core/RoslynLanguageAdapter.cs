@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
 
@@ -1008,7 +1009,17 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             yield break;
         }
 
-        var queryHasDot = query.Contains('.');
+        var lastDot = query.LastIndexOf('.');
+        var queryHasDot = lastDot >= 0;
+        var memberName = queryHasDot ? query[(lastDot + 1)..] : string.Empty;
+        // A plain C# member name is present in the metadata name table, including
+        // the suffix of an explicit interface implementation. Accessor keywords,
+        // escaped identifiers and signature queries keep the full display-name search.
+        var filterMetadataMembers = compilation.Language == LanguageNames.CSharp &&
+            queryHasDot && SyntaxFacts.IsValidIdentifier(memberName) &&
+            !memberName.StartsWith('@') && SyntaxFacts.GetKeywordKind(memberName) == SyntaxKind.None &&
+            SyntaxFacts.GetContextualKeywordKind(memberName) == SyntaxKind.None;
+        var memberSuffix = "." + memberName;
         foreach (var type in EnumerateAllTypes(compilation.GlobalNamespace, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1017,6 +1028,12 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 MatchesResolvePath(type.ToDisplayString(SymbolDisplayFormats.SignatureQualified), query))
             {
                 yield return type;
+                continue;
+            }
+
+            if (filterMetadataMembers && type.Locations.All(static location => location.IsInMetadata) &&
+                !type.MemberNames.Any(name => name == memberName || name.EndsWith(memberSuffix, StringComparison.Ordinal)))
+            {
                 continue;
             }
 
