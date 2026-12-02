@@ -10,12 +10,13 @@ namespace DotNetMcp.Core;
 /// </summary>
 public static class GeneratedSourcesPageCursor
 {
-    private const string Version = "v2";
+    private const string Version = "v3";
     public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(30);
 
     private sealed record Payload(
         string V,
         long Epoch,
+        string ProjectId,
         string AssemblyName,
         string TypeFullName,
         int Offset,
@@ -24,6 +25,7 @@ public static class GeneratedSourcesPageCursor
 
     public static string Encode(
         long epoch,
+        string projectId,
         string assemblyName,
         string typeFullName,
         int offset,
@@ -31,10 +33,12 @@ public static class GeneratedSourcesPageCursor
         DateTimeOffset? issuedAt = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tool);
+        ArgumentException.ThrowIfNullOrWhiteSpace(projectId);
         var issued = (issuedAt ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
         var json = JsonSerializer.Serialize(new Payload(
             Version,
             epoch,
+            projectId,
             assemblyName,
             typeFullName,
             offset,
@@ -46,6 +50,7 @@ public static class GeneratedSourcesPageCursor
     public static bool TryDecode(
         string? cursor,
         out long epoch,
+        out string projectId,
         out string assemblyName,
         out string typeFullName,
         out int offset,
@@ -55,6 +60,7 @@ public static class GeneratedSourcesPageCursor
         TimeSpan? ttl = null)
     {
         epoch = 0;
+        projectId = string.Empty;
         assemblyName = string.Empty;
         typeFullName = string.Empty;
         offset = 0;
@@ -73,6 +79,7 @@ public static class GeneratedSourcesPageCursor
             var payload = JsonSerializer.Deserialize<Payload>(json);
             if (payload is null ||
                 !string.Equals(payload.V, Version, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(payload.ProjectId) ||
                 string.IsNullOrWhiteSpace(payload.AssemblyName) ||
                 string.IsNullOrWhiteSpace(payload.TypeFullName) ||
                 string.IsNullOrWhiteSpace(payload.Tool) ||
@@ -93,6 +100,7 @@ public static class GeneratedSourcesPageCursor
             }
 
             epoch = payload.Epoch;
+            projectId = payload.ProjectId;
             assemblyName = payload.AssemblyName;
             typeFullName = payload.TypeFullName;
             offset = payload.Offset;

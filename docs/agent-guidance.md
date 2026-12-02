@@ -18,16 +18,19 @@ Standard loop:
 
 1. `workspace_open` on a `.sln` / `.slnx` / `.slnf` / project file under a trusted
    root. It returns immediately — loading runs MSBuild and the project's
-   analyzers/source generators, so only open trusted trees.
-2. Poll `workspace_status` until `phase` = `ready`. Do not retry `workspace_open`
-   while it is loading.
+   analyzers/source generators, so only open trusted trees. Check for a policy error
+   returned directly by `workspace_open`.
+2. Poll `workspace_status` only while `phase` is `loading`. On `failed`, inspect
+   `error`, `errorCode` and `suggestedAction`; on `cancelled` stop; on `idle`,
+   open a workspace first. Continue on `ready`.
 3. Resolve a `SymbolHandle`: `symbol_resolve` by name/FQN, or `symbol_resolve_at`
    by `path` + `line` + `column`.
 4. Work from the handle: `symbol_summary`, `symbol_goto_definition`,
-   `symbol_source`, `symbol_attribution` (handwritten vs generated, with
+   `symbol_source`, `symbol_attribution` for C# / VB handles (handwritten vs generated, with
    `triggers[]` back to the code that caused a generated member),
    `symbol_find_references` (includes exact XAML usages), `symbol_find_callers`,
-   `symbol_find_implementations`, `symbol_type_hierarchy`.
+   `symbol_find_implementations`, `symbol_type_hierarchy`. For an `fsharp:` handle,
+   skip attribution and continue to definition and references.
 
 Positions: `line`/`column` are 1-based, columns count UTF-16 code units (a tab is
 one column), `endColumn` is exclusive. A position emitted by one tool feeds the

@@ -114,6 +114,7 @@ public sealed class GeneratorQueryService
         return SoftBudgetPage.PageGenerated(
             run.Sources,
             epoch,
+            projectId,
             assemblyName,
             typeFullName,
             cursor,
@@ -169,6 +170,7 @@ public sealed class GeneratorQueryService
         var (page, pageError) = SoftBudgetPage.PageGenerated(
             run.Diagnostics,
             epoch,
+            projectId,
             assemblyName,
             typeFullName,
             cursor,

@@ -10,8 +10,60 @@ internal static class FileTextCodec
         return Decode(bytes);
     }
 
-    public static void Write(string path, string text, Encoding encoding) =>
-        File.WriteAllText(path, text, encoding);
+    internal static byte[] Encode(string text, Encoding encoding)
+    {
+        var strict = (Encoding)encoding.Clone();
+        strict.EncoderFallback = EncoderFallback.ExceptionFallback;
+        var preamble = strict.GetPreamble();
+        var content = strict.GetBytes(text);
+        var bytes = new byte[preamble.Length + content.Length];
+        preamble.CopyTo(bytes, 0);
+        content.CopyTo(bytes, preamble.Length);
+        return bytes;
+    }
+
+    internal readonly record struct CompareWriteResult(
+        bool Matched, bool Written, bool Uncertain, Exception? Error, byte[]? Observed);
+
+    internal static CompareWriteResult CompareAndWrite(
+        FileStream stream, byte[] expected, byte[] replacement, CancellationToken cancellationToken = default)
+    {
+        stream.Position = 0;
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!buffer.GetBuffer().AsSpan(0, checked((int)buffer.Length)).SequenceEqual(expected))
+        {
+            return new(false, false, false, null, buffer.ToArray());
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            WriteBytes(stream, replacement);
+            return new(true, true, false, null, null);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                WriteBytes(stream, expected);
+                return new(true, false, false, ex, null);
+            }
+            catch (Exception)
+            {
+                return new(true, false, true, ex, null);
+            }
+        }
+    }
+
+    private static void WriteBytes(FileStream stream, byte[] bytes)
+    {
+        stream.Position = 0;
+        stream.Write(bytes);
+        stream.SetLength(bytes.Length);
+        stream.Flush(flushToDisk: true);
+    }
 
     /// <summary>
     /// Decode for a write-back. False when the bytes cannot be re-encoded without replacement,

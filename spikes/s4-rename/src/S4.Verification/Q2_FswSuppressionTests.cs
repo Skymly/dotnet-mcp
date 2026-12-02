@@ -28,7 +28,7 @@ public sealed class Q2_FswSuppressionTests
                     Debounce = TimeSpan.Zero,
                     FileWatcher = watcher,
                     WriteSuppression = suppression
-                });
+                }, TrustedRoots.Create([dir]));
 
             host.BeginOpen(sln);
             await RenameWorkspace.WaitReadyAsync(host);
@@ -72,7 +72,7 @@ public sealed class Q2_FswSuppressionTests
                 {
                     Debounce = TimeSpan.Zero,
                     FileWatcher = watcher
-                });
+                }, TrustedRoots.Create([dir]));
 
             host.BeginOpen(sln);
             await RenameWorkspace.WaitReadyAsync(host);
@@ -109,7 +109,7 @@ public sealed class Q2_FswSuppressionTests
                     Debounce = TimeSpan.Zero,
                     FileWatcher = watcher,
                     WriteSuppression = suppression
-                });
+                }, TrustedRoots.Create([dir]));
 
             host.BeginOpen(sln);
             await RenameWorkspace.WaitReadyAsync(host);
@@ -154,17 +154,37 @@ public sealed class Q2_FswSuppressionTests
             var method = await RenameWorkspace.RequireMethodAsync(session, "RenameApp.Widget", "Ping");
             var preview = await host.PreviewAsync(method, "Pong");
             var epochAtPreview = host.Epoch;
+            var expectedPaths = new[] { Path.Combine(dir, "Caller.cs"), Path.Combine(dir, "Widget.cs") };
+            Assert.Equal(expectedPaths, preview.Documents.Select(d => d.Path).OrderBy(p => p, StringComparer.Ordinal).ToArray());
+            var deliveries = new List<string[]>();
+            var suppressed = new List<bool>();
+            watcher.Start([dir], paths =>
+            {
+                deliveries.Add(paths.ToArray());
+                suppressed.Add(paths.All(host.WriteSuppression.IsSuppressed));
+                host.OnPathsChanged(paths);
+            });
 
             host.Apply(preview.PreviewId, raiseAfterWrite: false, watcher);
             _output.WriteLine($"epochAtPreview={epochAtPreview} epochAfterApply={host.Epoch} files={preview.Documents.Count}");
+            Assert.Equal(expectedPaths, Assert.Single(deliveries).OrderBy(p => p, StringComparer.Ordinal).ToArray());
+            Assert.Equal(new[] { true }, suppressed);
             Assert.Equal(epochAtPreview + 1, host.Epoch);
 
             var after = host.Session();
-            var widget = Path.Combine(dir, "Widget.cs");
-            var doc = after.Solution.GetDocumentIdsWithFilePath(widget).Single();
-            var text = (await after.Solution.GetDocument(doc)!.GetTextAsync()).ToString();
-            Assert.Contains("Pong", text, StringComparison.Ordinal);
-            Assert.Equal(await File.ReadAllTextAsync(widget), text);
+            foreach (var path in expectedPaths)
+            {
+                var doc = after.Solution.GetDocumentIdsWithFilePath(path).Single();
+                var text = (await after.Solution.GetDocument(doc)!.GetTextAsync()).ToString();
+                Assert.Contains("Pong", text, StringComparison.Ordinal);
+                Assert.Equal(await File.ReadAllTextAsync(path), text);
+            }
+            watcher.Raise(expectedPaths);
+            Assert.Equal(2, deliveries.Count);
+            Assert.Equal(expectedPaths, deliveries[1].OrderBy(p => p, StringComparer.Ordinal).ToArray());
+            Assert.Equal(new[] { true, false }, suppressed);
+            Assert.Equal(epochAtPreview + 2, host.Epoch);
+            _output.WriteLine($"manual deliveries={deliveries.Count} suppressed={string.Join(",", suppressed)} epochAfterExternal={host.Epoch}");
         }
         finally
         {

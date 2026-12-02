@@ -32,6 +32,7 @@ public static class StdioClientProbe
         {
             "timeout-60" => await TimeoutAsync(client, sleepSeconds: 90, timeoutMs: 60_000),
             "timeout-short" => await TimeoutAsync(client, sleepSeconds: 5, timeoutMs: 1_000),
+            "no-caller-deadline" => await TimeoutAsync(client, sleepSeconds: 90, timeoutMs: null),
             "progress-60" => await ProgressTimeoutAsync(client, sleepSeconds: 90, timeoutMs: 60_000),
             "manual" => await ManualAsync(client),
             "tasks" => await TasksAsync(client),
@@ -60,7 +61,7 @@ public static class StdioClientProbe
             arguments = [];
         }
 
-        Console.WriteLine($"stdio transport: {command} {string.Join(' ', arguments)}");
+        Console.Error.WriteLine($"stdio transport: {command} {string.Join(' ', arguments)}");
         return await McpClient.CreateAsync(new StdioClientTransport(new StdioClientTransportOptions
         {
             Name = "s3-long-running",
@@ -83,24 +84,27 @@ public static class StdioClientProbe
         return 0;
     }
 
-    private static async Task<int> TimeoutAsync(McpClient client, int sleepSeconds, int timeoutMs)
+    private static async Task<int> TimeoutAsync(McpClient client, int sleepSeconds, int? timeoutMs)
     {
-        using var cts = new CancellationTokenSource(timeoutMs);
+        using var cts = timeoutMs is int ms ? new CancellationTokenSource(ms) : null;
         var sw = Stopwatch.StartNew();
         try
         {
             var result = await client.CallToolAsync(
                 "sleep_long",
                 new Dictionary<string, object?> { ["seconds"] = sleepSeconds },
-                cancellationToken: cts.Token);
+                cancellationToken: cts?.Token ?? CancellationToken.None);
             sw.Stop();
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                outcome = "completed",
+                outcome = result.IsError is true ? "toolError" : "completed",
+                timeoutMs,
+                sleepSeconds,
+                callerCancelled = cts?.IsCancellationRequested ?? false,
                 elapsedMs = sw.ElapsedMilliseconds,
                 text = InProcessMcpFixture.TextOf(result)
             }));
-            return 0;
+            return result.IsError is true ? 1 : 0;
         }
         catch (Exception ex)
         {
@@ -111,10 +115,11 @@ public static class StdioClientProbe
                 elapsedMs = sw.ElapsedMilliseconds,
                 timeoutMs,
                 sleepSeconds,
+                callerCancelled = cts?.IsCancellationRequested ?? false,
                 exceptionType = ex.GetType().FullName,
                 message = ex.Message
             }));
-            return 0; // observational
+            return ex is OperationCanceledException && cts?.IsCancellationRequested == true ? 0 : 1;
         }
     }
 
@@ -134,12 +139,15 @@ public static class StdioClientProbe
             sw.Stop();
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                outcome = "completed",
+                outcome = result.IsError is true ? "toolError" : "completed",
+                timeoutMs,
+                sleepSeconds,
+                callerCancelled = cts.IsCancellationRequested,
                 elapsedMs = sw.ElapsedMilliseconds,
                 progressReports = reports,
                 text = InProcessMcpFixture.TextOf(result)
             }));
-            return 0;
+            return result.IsError is true ? 1 : 0;
         }
         catch (Exception ex)
         {
@@ -150,12 +158,13 @@ public static class StdioClientProbe
                 elapsedMs = sw.ElapsedMilliseconds,
                 timeoutMs,
                 sleepSeconds,
+                callerCancelled = cts.IsCancellationRequested,
                 progressReports = reports,
                 exceptionType = ex.GetType().FullName,
                 message = ex.Message,
-                note = "C# client cancels via CancellationToken; progress does not extend this CTS. TS SDK defaults resetTimeoutOnProgress=false."
+                note = "The caller configured this CancellationToken deadline; progress cannot extend it."
             }));
-            return 0;
+            return ex is OperationCanceledException && cts.IsCancellationRequested ? 0 : 1;
         }
     }
 

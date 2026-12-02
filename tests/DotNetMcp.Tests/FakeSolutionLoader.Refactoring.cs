@@ -59,11 +59,19 @@ public sealed partial class FakeSolutionLoader
         Directory.CreateDirectory(projectDir);
         var projectFilePath = Path.Combine(projectDir, "VbRefactorApp.vbproj");
         var widgetPath = Path.Combine(projectDir, "Widget.vb");
+        var callerPath = Path.Combine(projectDir, "Caller.vb");
         File.WriteAllText(projectFilePath, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
         File.WriteAllText(widgetPath, """
             Public Class Widget
                 Public count As Integer
             End Class
+            """);
+        File.WriteAllText(callerPath, """
+            Public Module Caller
+                Public Function Read(widget As Widget) As Integer
+                    Return widget.count
+                End Function
+            End Module
             """);
 
         return CreateOnDiskProject(
@@ -72,8 +80,8 @@ public sealed partial class FakeSolutionLoader
             "VbRefactorApp",
             LanguageNames.VisualBasic,
             new VisualBasicCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
-            ("Widget.vb", widgetPath),
-            "Failed to apply AdhocWorkspace VB encapsulate-field fixture.");
+            "Failed to apply AdhocWorkspace VB encapsulate-field fixture.",
+            ("Widget.vb", widgetPath), ("Caller.vb", callerPath));
     }
 
     public static LoadedSolution CreateProjectFixAllLoadedOnDisk(string root)

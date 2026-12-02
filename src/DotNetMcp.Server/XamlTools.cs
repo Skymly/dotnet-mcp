@@ -287,7 +287,9 @@ public sealed class XamlTools
                 Column = i.Column,
                 EndLine = i.EndLine,
                 EndColumn = i.EndColumn,
-                ProjectId = i.ProjectId
+                ProjectId = i.ProjectId,
+                Start = i.Start,
+                Length = i.Length
             }).ToArray(),
             Truncated = success.Truncated,
             NextCursor = success.NextCursor,

@@ -108,6 +108,7 @@ public class ProjectListGeneratorDiagnosticsSeamTests
 
             var crossed = DotNetMcp.Core.GeneratedSourcesPageCursor.Encode(
                 epoch: fx.WorkspaceHost.CurrentEpoch,
+                projectId: projectId,
                 assemblyName: "CustomGenerator",
                 typeFullName: "CustomGenerator.DiagnosticEmittingGenerator",
                 offset: 0,
@@ -152,6 +153,7 @@ public class ProjectListGeneratorDiagnosticsSeamTests
 
             var stale = DotNetMcp.Core.GeneratedSourcesPageCursor.Encode(
                 epoch: 999_999,
+                projectId: projectId,
                 assemblyName: "CustomGenerator",
                 typeFullName: "CustomGenerator.DiagnosticEmittingGenerator",
                 offset: 0,

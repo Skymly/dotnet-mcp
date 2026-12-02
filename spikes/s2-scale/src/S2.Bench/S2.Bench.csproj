@@ -7,6 +7,7 @@
     <RootNamespace>S2.Bench</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="S2.Tests" />
     <ProjectReference Include="..\S2.Core\S2.Core.csproj" />
   </ItemGroup>
 </Project>

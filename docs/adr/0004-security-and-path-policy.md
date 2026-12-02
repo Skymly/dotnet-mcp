@@ -150,3 +150,7 @@ ADR-0001/0002 原稿完全未提及安全，而本项目是**面向公开发布�
 - **加载隔离**：每条路径一个可卸载 `AssemblyLoadContext`；默认上下文已能满足的依赖（`Microsoft.CodeAnalysis`、BCL 等）返回 null 交回宿主绑定，保证 `ISourceGenerator`/`DiagnosticAnalyzer` 类型身份一致。
 - **刷新面**：写操作提交 epoch（`CommitEpochWithFSharpSnapshot`）时按 `(Exists, Length, LastWriteTimeUtc)` 指纹 re-stat 每条 analyzer 路径；变化的引用换新 loader 实例重建（新引用与旧引用比较不等，solution diff 才生效），未变化的引用原样保留。指纹依赖"重写必然触碰 mtime"；同长度且同 mtime 的字节替换（如保留时间戳的拷贝工具）会漏检——作为已知限制接受。
 - **analyzer DLL 缺失不降级**：文件消失的已物化引用保留（已加载字节仍可用），不引入新失败面。
+
+## Amendment 12：Analyzer config 加载图门禁
+
+MSBuild 可从项目目录及其父目录继承 `.editorconfig` 和 `.globalconfig`。实际加载的 analyzer config 文档与其他文档一样，只可位于受信根或既有工具链根内；工具链根只授予读取，不授予写入权限。若配置文件位于工作区根外，用户须显式选择并配置可信的窄范围目录，不因继承自动信任父目录。

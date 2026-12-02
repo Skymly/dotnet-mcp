@@ -45,4 +45,6 @@ public interface IWorkspaceSession : IDisposable
     /// list (issue #551). Sessions without loader provenance report none.
     /// </summary>
     IReadOnlyList<string> DeclaredUnresolvedAnalyzerPaths(ProjectId projectId) => [];
+
+    EvaluatedReferenceInputs? EvaluatedReferences(ProjectId projectId) => null;
 }

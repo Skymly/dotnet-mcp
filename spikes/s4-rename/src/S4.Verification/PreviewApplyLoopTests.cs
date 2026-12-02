@@ -19,7 +19,7 @@ public sealed class PreviewApplyLoopTests
             var beforeDisk = RenameWorkspace.SnapshotDisk(dir);
             var loaded = RenameWorkspace.LoadHandwritten(dir);
             var host = new RenameApplyHost(loaded);
-            var symbols = new SymbolQueryService(new GeneratorQueryService());
+            var symbols = new RoslynLanguageAdapter(new GeneratorQueryService());
 
             var before = host.Session();
             var old = await symbols.ResolveByNameAsync(before, "RenameApp.Widget.Ping");

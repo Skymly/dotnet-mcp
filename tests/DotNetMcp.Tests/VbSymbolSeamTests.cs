@@ -253,14 +253,13 @@ public class VbSymbolSeamTests
     [Fact]
     public async Task msbuild_mixed_solution_resolves_vb_type_and_goto_definition()
     {
-        var slnx = Path.Combine(
-            AppContext.BaseDirectory, "fixtures", "MixedCsharpVb", "Mixed.slnx");
+        var slnx = MsBuildWorkspaceIntegrationTests.MixedSlnx;
         Assert.True(File.Exists(slnx), $"Missing fixture: {slnx}");
         var root = Path.GetDirectoryName(slnx)!;
 
         await using var fx = new InProcessMcpFixture(
             TrustedRoots.Create([root]),
-            new MsBuildSolutionLoader(TrustedRoots.Create([Directory.GetCurrentDirectory()])));
+            new MsBuildSolutionLoader(TrustedRoots.Create([root])));
 
         await WorkspaceReady.OpenUntilReadyAsync(fx, slnx, WorkspaceReady.MsBuildTimeout);
         var handle = await ResolveHandleAsync(fx, "VbLib.Widget");

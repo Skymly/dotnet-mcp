@@ -4,6 +4,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseMaui>true</UseMaui>
+    <MauiStrictXamlCompilation>true</MauiStrictXamlCompilation>
+    <WarningsAsErrors>$(WarningsAsErrors);XC0022</WarningsAsErrors>
     <SingleProject>true</SingleProject>
     <OutputType>Library</OutputType>
     <RootNamespace>MauiPage</RootNamespace>

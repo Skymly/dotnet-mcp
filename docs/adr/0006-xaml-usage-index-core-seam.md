@@ -12,7 +12,7 @@ XAML 仍是「Core 内层 API 的调用者」，不是 `ILanguageAdapter`（ADR-
 
 ## 决策
 
-1. **Core 拥有抽象 `IXamlUsageSource`**（`src/DotNetMcp.Core/IXamlUsageSource.cs`）：`GetUsagesAsync(session, projectId)` 返回一个项目内全部注册 XAML 文档的使用点，`FindAtPositionAsync` 做位置反查，`IsXamlDocumentPath` 做扩展名门槛。`XamlUsagePoint` 携带 `FilePath` / `Start` / `Length` / 位置四元组 / `ProjectId` / `Kind` / `Confidence` / `SymbolKey` / `Handle` / `Snippet`。`SymbolKey` 与 `Handle` 内嵌签名同为 `SignatureQualified` 字符串，构造泛型符号归一化为 `OriginalDefinition`。
+1. **Core 拥有抽象 `IXamlUsageSource`**（`src/DotNetMcp.Core/IXamlUsageSource.cs`）：`GetUsagesAsync(session, projectId)` 返回一个项目内全部注册 XAML 文档的使用点，`FindAtPositionAsync` 做位置反查，`IsXamlDocumentPath` 做扩展名门槛。`XamlUsagePoint` 携带 `FilePath` / `Start` / `Length` / 位置四元组 / `ProjectId` / `Kind` / `Confidence` / `SymbolKey` / `Handle` / `Snippet`。`SymbolKey` 是展示用签名，不证明跨程序集身份；工作区定义按归属定义项目的规范句柄匹配，外部元数据按程序集身份及签名匹配。构造泛型符号归一化为 `OriginalDefinition`。
 
 2. **`DotNetMcp.Xaml` 实现 `XamlUsageIndex`**：只扫项目 `AdditionalDocuments` 中已注册框架的文档（`.axaml` 即 Avalonia；`.xaml` 需根默认 xmlns 为 MAUI URI），element / attribute / binding 的解析复用 `XamlDocumentService` 的 xmlns、`x:DataType`、`x:Class`、静态 DataContext 规则，不复制一份命名空间逻辑。能经类型上下文解析的使用点标 `Exact`；只有名字匹配（无 `x:DataType`、`ElementName` / `RelativeSource` / `$parent` 场景）的 binding 段标 `Unverified`。解析不出目标符号的构造不出使用点。
 
@@ -34,7 +34,7 @@ XAML 仍是「Core 内层 API 的调用者」，不是 `ILanguageAdapter`（ADR-
 
 ## 后果
 
-- 使用点语义（kind、confidence、位置四元组）在 `XamlUsageIndexTests` 锁定；消费侧只做 merge / dispatch——`symbol_find_references` 并入分页流（`XamlUsageReferenceTests`），`symbol_resolve_at` 反查使用点后复用同一「句柄→summary」路径，XAML 使用点恒为 `resolvedFrom=Reference`（`XamlResolveAtTests`）。
+- 使用点语义（kind、confidence、位置四元组）在 `XamlUsageIndexTests` 锁定；`symbol_find_references` 并入 Exact 使用点分页流（`XamlUsageReferenceTests`），`symbol_resolve_at` 仅对 Exact 使用点复用「句柄→summary」路径并返回 `resolvedFrom=Reference`；Unverified 使用点没有已验证的 receiver，返回 `NoSymbolAtPosition`（`XamlResolveAtTests`）。
 - `IWorkspaceSessionCaches` 增一员；`IWorkspaceSession` 不变。
 - 未接线时 Core 与 4.0 行为一致，无回归面。
 

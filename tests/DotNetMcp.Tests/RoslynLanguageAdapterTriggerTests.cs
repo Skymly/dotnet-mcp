@@ -12,6 +12,67 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class RoslynLanguageAdapterTriggerTests
 {
+    [Fact]
+    public async Task json_type_info_uses_renamed_attribute_for_the_same_serialized_type()
+    {
+        const string source = """
+            using System.Text.Json.Serialization;
+            using System.Text.Json.Serialization.Metadata;
+            namespace Spoof {
+                [System.AttributeUsage(System.AttributeTargets.Class, AllowMultiple = true)]
+                public sealed class JsonSerializableAttribute : System.Attribute {
+                    public JsonSerializableAttribute(System.Type value) { }
+                }
+            }
+            public class Value { }
+            [JsonSerializable(typeof(Value))]
+            [JsonSerializable(typeof(Value), TypeInfoPropertyName = "Renamed")]
+            [Spoof.JsonSerializable(typeof(Value))]
+            public class Context
+            {
+                public JsonTypeInfo<Value> Value => null!;
+                public JsonTypeInfo<Value> Renamed => null!;
+                public object Shared => null!;
+            }
+            """;
+        using var session = CreateSession(source, includePlatformReferences: true);
+        var (project, type) = await LoadTypeAsync(session, "Context");
+        var generator = new GeneratorIdentity("System.Text.Json.SourceGeneration",
+            "System.Text.Json.SourceGeneration.JsonSourceGenerator", "1");
+        foreach (var (name, expected) in new[]
+        {
+            ("Value", "JsonSerializable(typeof(Value))"),
+            ("Renamed", "JsonSerializable(typeof(Value), TypeInfoPropertyName = \"Renamed\")")
+        })
+        {
+            var (triggers, message) = await Adapter().ResolveTriggersAsync(
+                session, project, type.GetMembers(name).Single(), generator, CancellationToken.None);
+            Assert.Null(message);
+            var trigger = Assert.Single(triggers);
+            Assert.Equal(GenerationTriggerConfidence.Exact, trigger.Confidence);
+            Assert.Equal(expected, source.Substring(trigger.Start!.Value, trigger.Length!.Value));
+        }
+        var (shared, sharedMessage) = await Adapter().ResolveTriggersAsync(
+            session, project, type.GetMembers("Shared").Single(), generator, CancellationToken.None);
+        Assert.Null(sharedMessage);
+        Assert.Equal(2, shared.Count);
+        Assert.All(shared, trigger => Assert.Equal(GenerationTriggerConfidence.Convention, trigger.Confidence));
+        Assert.NotEqual(shared[0].Start, shared[1].Start);
+
+        var compilation = await project.GetCompilationAsync();
+        using var image = new MemoryStream();
+        var emitted = compilation!.Emit(image);
+        Assert.True(emitted.Success, string.Join("\n", emitted.Diagnostics));
+        var metadataCompilation = CSharpCompilation.Create("MetadataConsumer", references:
+            compilation.References.Append(MetadataReference.CreateFromImage(image.ToArray())));
+        var metadataType = metadataCompilation.GetTypeByMetadataName("Context");
+        Assert.NotNull(metadataType);
+        var (withoutSyntax, missingMessage) = await Adapter().ResolveTriggersAsync(
+            session, project, metadataType!.GetMembers("Renamed").Single(), generator, CancellationToken.None);
+        Assert.Empty(withoutSyntax);
+        Assert.NotNull(missingMessage);
+    }
+
     private const string ConventionSource = """
         using System;
 
@@ -196,7 +257,7 @@ public class RoslynLanguageAdapterTriggerTests
         Assert.Equal("GeneratorHost.PartialThing.GeneratedImpl()", parsed!.SignatureQualifiedName);
     }
 
-    private static FakeSession CreateSession(string source)
+    private static FakeSession CreateSession(string source, bool includePlatformReferences = false)
     {
         var workspace = new AdhocWorkspace();
         var projectId = ProjectId.CreateNewId();
@@ -212,8 +273,11 @@ public class RoslynLanguageAdapterTriggerTests
             docId, "Host.cs", SourceText.From(source), filePath: @"C:\fake\Host.cs");
         solution = solution.WithProjectCompilationOptions(
             projectId, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-        solution = solution.AddMetadataReference(
-            projectId, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        var references = includePlatformReferences
+            ? ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
+            : [typeof(object).Assembly.Location];
+        foreach (var reference in references)
+            solution = solution.AddMetadataReference(projectId, MetadataReference.CreateFromFile(reference));
         if (!workspace.TryApplyChanges(solution))
         {
             throw new InvalidOperationException("Failed to apply trigger-rule AdhocWorkspace.");

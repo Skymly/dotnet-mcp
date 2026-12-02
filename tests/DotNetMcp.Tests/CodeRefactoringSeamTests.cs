@@ -1,9 +1,50 @@
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 
 namespace DotNetMcp.Tests;
 
 public class CodeRefactoringSeamTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task semantic_predicate_rejects_original_field_and_readonly_property(bool vb)
+    {
+        var root = CreateTempDir("semantic-negative");
+        var projectDir = Path.Combine(root, "lib");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            var loader = vb
+                ? FakeSolutionLoader.ImmediateWithVbEncapsulateFieldOnDisk(projectDir)
+                : FakeSolutionLoader.ImmediateWithEncapsulateFieldOnDisk(projectDir);
+            await using var fx = new InProcessMcpFixture(TestTrustedRoots.Create(root), loader);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            using (session)
+            {
+                var project = Assert.Single(session!.Solution.Projects);
+                Assert.False(await HasEncapsulatedCountAsync(project));
+                var widget = Assert.Single(project.Documents, document => document.Name.StartsWith("Widget.", StringComparison.Ordinal));
+                var caller = Assert.Single(project.Documents, document => document.Name.StartsWith("Caller.", StringComparison.Ordinal));
+                var readonlyWidget = vb
+                    ? "Public Class Widget\n Public ReadOnly Property Count As Integer\nEnd Class\n"
+                    : "namespace RefactorApp; public class Widget { public int Count { get; } }\n";
+                var callerText = (await caller.GetTextAsync()).ToString()
+                    .Replace("widget.count", "widget.Count", StringComparison.Ordinal);
+                var candidate = project.Solution.WithDocumentText(widget.Id, SourceText.From(readonlyWidget))
+                    .WithDocumentText(caller.Id, SourceText.From(callerText));
+                Assert.False(await HasEncapsulatedCountAsync(candidate.GetProject(project.Id)!));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Fact]
     public async Task list_refactorings_returns_first_party_actions_for_public_field()
     {
@@ -46,12 +87,13 @@ public class CodeRefactoringSeamTests
 
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
             var before = await File.ReadAllTextAsync(Path.Combine(projectDir, "Widget.cs"));
+            var callerBefore = await File.ReadAllTextAsync(Path.Combine(projectDir, "Caller.cs"));
             var handle = await ResolveAsync(fx, "RefactorApp.Widget.count");
             var preview = await PreviewWorkingAsync(fx, handle);
             Assert.False(string.IsNullOrWhiteSpace(preview.PreviewId));
-            Assert.NotEmpty(preview.Documents);
-            Assert.Contains(preview.Documents, d => LooksLikeEncapsulate(d.NewText));
+            Assert.Equal(2, preview.Documents.Count);
             Assert.Equal(before, await File.ReadAllTextAsync(Path.Combine(projectDir, "Widget.cs")));
+            Assert.Equal(callerBefore, await File.ReadAllTextAsync(Path.Combine(projectDir, "Caller.cs")));
         }
         finally
         {
@@ -81,10 +123,15 @@ public class CodeRefactoringSeamTests
                 new Dictionary<string, object?> { ["previewId"] = preview.PreviewId });
             Assert.True(apply.IsError is not true, InProcessMcpFixture.TextOf(apply));
 
-            var after = await File.ReadAllTextAsync(Path.Combine(projectDir, "Widget.cs"));
-            Assert.True(LooksLikeEncapsulate(after), after);
             var written = InProcessMcpFixture.Deserialize<SymbolApplyRefactoringResultDto>(apply);
-            Assert.Contains(written.WrittenPaths, p => p.EndsWith("Widget.cs", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(2, written.WrittenPaths.Count);
+            Assert.Contains(Path.Combine(projectDir, "Widget.cs"), written.WrittenPaths);
+            Assert.Contains(Path.Combine(projectDir, "Caller.cs"), written.WrittenPaths);
+            foreach (var document in preview.Documents)
+            {
+                Assert.Equal(document.NewText, await File.ReadAllTextAsync(document.Path));
+            }
+            Assert.True(await EncapsulatedOnDiskAsync(fx));
 
             var oldSummary = await fx.Client.CallToolAsync(
                 "symbol_summary",
@@ -149,19 +196,20 @@ public class CodeRefactoringSeamTests
             var handle = await ResolveAsync(fx, "Widget.count");
             Assert.StartsWith("vb:", handle, StringComparison.Ordinal);
             var preview = await PreviewWorkingAsync(fx, handle);
+            Assert.Equal(2, preview.Documents.Count);
             var apply = await fx.Client.CallToolAsync(
                 "symbol_apply_refactoring",
                 new Dictionary<string, object?> { ["previewId"] = preview.PreviewId });
             Assert.True(apply.IsError is not true, InProcessMcpFixture.TextOf(apply));
-            var after = await File.ReadAllTextAsync(Path.Combine(projectDir, "Widget.vb"));
-            Assert.False(string.Equals(
-                """
-                Public Class Widget
-                    Public count As Integer
-                End Class
-                """.ReplaceLineEndings("\n"),
-                after.ReplaceLineEndings("\n"),
-                StringComparison.Ordinal));
+            var written = InProcessMcpFixture.Deserialize<SymbolApplyRefactoringResultDto>(apply);
+            Assert.Equal(2, written.WrittenPaths.Count);
+            Assert.Contains(Path.Combine(projectDir, "Widget.vb"), written.WrittenPaths);
+            Assert.Contains(Path.Combine(projectDir, "Caller.vb"), written.WrittenPaths);
+            foreach (var document in preview.Documents)
+            {
+                Assert.Equal(document.NewText, await File.ReadAllTextAsync(document.Path));
+            }
+            Assert.True(await EncapsulatedOnDiskAsync(fx));
         }
         finally
         {
@@ -254,36 +302,111 @@ public class CodeRefactoringSeamTests
     {
         var listed = await ListAsync(fx, handle);
         Assert.NotEmpty(listed.Items);
-        foreach (var item in listed.Items)
+        var failures = new List<string>();
+        Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+        using (session)
         {
-            var preview = await fx.Client.CallToolAsync(
-                "symbol_preview_refactoring",
-                new Dictionary<string, object?>
+            var original = session!.Solution;
+            var project = Assert.Single(original.Projects);
+            Assert.False(await HasEncapsulatedCountAsync(project));
+            foreach (var item in listed.Items)
+            {
+                var preview = await fx.Client.CallToolAsync(
+                    "symbol_preview_refactoring",
+                    new Dictionary<string, object?>
+                    {
+                        ["handle"] = handle,
+                        ["refactoringIndex"] = item.RefactoringIndex,
+                        ["actionId"] = item.ActionId
+                    });
+                if (preview.IsError is true)
                 {
-                    ["handle"] = handle,
-                    ["refactoringIndex"] = item.RefactoringIndex
-                });
-            if (preview.IsError is true)
-            {
-                continue;
-            }
+                    failures.Add(item.Title + ": " + InProcessMcpFixture.TextOf(preview));
+                    continue;
+                }
 
-            var body = InProcessMcpFixture.Deserialize<SymbolPreviewRefactoringResultDto>(preview);
-            if (body.Documents.Any(d => LooksLikeEncapsulate(d.NewText) || d.NewText != d.OldText))
-            {
-                return body;
+                var body = InProcessMcpFixture.Deserialize<SymbolPreviewRefactoringResultDto>(preview);
+                if (!body.Documents.Any(slice =>
+                    Path.GetFileNameWithoutExtension(slice.Path).Equals("Caller", StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+                var candidate = original;
+                foreach (var slice in body.Documents)
+                {
+                    var document = Assert.Single(project.Documents, document => document.FilePath == slice.Path);
+                    candidate = candidate.WithDocumentText(document.Id, SourceText.From(slice.NewText));
+                }
+                if (await HasEncapsulatedCountAsync(candidate.GetProject(project.Id)!))
+                {
+                    return body;
+                }
+                failures.Add(item.Title + ": semantic predicate was false");
             }
         }
 
-        Assert.Fail("No Code Refactoring preview changed handwritten text. " +
-                    string.Join(" | ", listed.Items.Select(i => i.Title)));
+        Assert.Fail("No encapsulate-with-uses action produced a writable Count property and rebound Caller.Read. " +
+                    string.Join(" | ", listed.Items.Select(i => i.Title)) + " " + string.Join("\n", failures));
         return null!;
     }
 
-    internal static bool LooksLikeEncapsulate(string text) =>
-        text.Contains("get", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("set", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Count", StringComparison.Ordinal);
+    internal static async Task<bool> EncapsulatedOnDiskAsync(InProcessMcpFixture fx)
+    {
+        Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+        using (session)
+        {
+            return await HasEncapsulatedCountAsync(Assert.Single(session!.Solution.Projects));
+        }
+    }
+
+    internal static async Task<bool> HasEncapsulatedCountAsync(Project project)
+    {
+        var compilation = await project.GetCompilationAsync();
+        if (compilation is null)
+        {
+            return false;
+        }
+        var isVb = project.Language == LanguageNames.VisualBasic;
+        var widget = compilation.GetTypeByMetadataName(isVb ? "Widget" : "RefactorApp.Widget");
+        var caller = compilation.GetTypeByMetadataName(isVb ? "Caller" : "RefactorApp.Caller");
+        if (widget is null || caller is null)
+        {
+            return false;
+        }
+        var comparison = isVb ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var properties = widget.GetMembers().OfType<IPropertySymbol>().Where(property =>
+            property.Name.Equals("Count", comparison) &&
+            property.Type.SpecialType == SpecialType.System_Int32 &&
+            property.GetMethod is not null && property.SetMethod is not null).ToArray();
+        if (properties.Length != 1)
+        {
+            return false;
+        }
+        var read = caller.GetMembers("Read").OfType<IMethodSymbol>().SingleOrDefault();
+        if (read is null)
+        {
+            return false;
+        }
+        foreach (var reference in read.DeclaringSyntaxReferences)
+        {
+            var node = await reference.GetSyntaxAsync();
+            if (isVb && node.Parent is Microsoft.CodeAnalysis.VisualBasic.Syntax.MethodBlockBaseSyntax block)
+            {
+                node = block;
+            }
+            var model = compilation.GetSemanticModel(node.SyntaxTree);
+            foreach (var access in node.DescendantNodes().Where(node =>
+                node is Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax ||
+                node is Microsoft.CodeAnalysis.VisualBasic.Syntax.MemberAccessExpressionSyntax))
+            {
+                if (SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(access).Symbol, properties[0]))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     internal static string CreateTempDir(string prefix)
     {

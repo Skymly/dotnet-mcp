@@ -89,6 +89,7 @@ public class ProjectFixAllSeamTests
             var listed = await DiagnosticFixSeamTests.ListFixesAsync(fx, occurrence);
             var args = DiagnosticFixSeamTests.Locator(occurrence);
             args["fixIndex"] = listed.Items[0].FixIndex;
+            args["actionId"] = listed.Items[0].ActionId;
             args["scope"] = "solution";
             var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", args);
             Assert.True(preview.IsError is true);
@@ -129,6 +130,7 @@ public class ProjectFixAllSeamTests
                 i.Title.Contains("System.Collections.Generic", StringComparison.Ordinal));
             var args = DiagnosticFixSeamTests.Locator(one);
             args["fixIndex"] = usingFix.FixIndex;
+            args["actionId"] = usingFix.ActionId;
             args["scope"] = "project";
             var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", args);
             Assert.True(preview.IsError is true);
@@ -171,6 +173,7 @@ public class ProjectFixAllSeamTests
             var listed = await DiagnosticFixSeamTests.ListFixesAsync(fx, one);
             var args = DiagnosticFixSeamTests.Locator(one);
             args["fixIndex"] = listed.Items[0].FixIndex;
+            args["actionId"] = listed.Items[0].ActionId;
             args["scope"] = "project";
             var preview = await fx.Client.CallToolAsync("diagnostics_preview_fix", args);
             Assert.True(preview.IsError is true);

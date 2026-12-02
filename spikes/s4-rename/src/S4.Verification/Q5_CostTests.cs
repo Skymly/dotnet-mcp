@@ -37,16 +37,16 @@ public sealed class Q5_CostTests
                 last = slices;
             }
 
-            samples.Sort();
-            var median = samples[samples.Count / 2];
+            var median = samples.OrderBy(ms => ms).ElementAt(samples.Count / 2);
             var payload = new
             {
+                measurement = "Renamer.RenameSymbolAsync through GetChanges, old/new text reads and slice construction",
                 samplesMs = samples,
                 medianMs = median,
                 documentCount = last.Count,
                 files = last.Select(s => Path.GetFileName(s.Path)).ToArray()
             };
-            Observation.WriteJson("rename-cost.json", payload);
+            Observation.WriteJson("rename-preview-full-cost.json", payload);
             _output.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
 
             Assert.Equal(2, last.Count);

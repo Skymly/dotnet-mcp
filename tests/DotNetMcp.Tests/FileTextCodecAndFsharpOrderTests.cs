@@ -21,11 +21,17 @@ public class FileTextCodecTests
             var (text, encoding) = FileTextCodec.Read(path);
             Assert.Equal("hello", text);
             Assert.True(encoding.GetPreamble().Length > 0);
-            FileTextCodec.Write(path, "hello-new", encoding);
+            var original = File.ReadAllBytes(path);
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                var result = FileTextCodec.CompareAndWrite(stream, original, FileTextCodec.Encode("hello-new", encoding));
+                Assert.True(result.Written);
+            }
             var bytes = File.ReadAllBytes(path);
             Assert.Equal(0xEF, bytes[0]);
             Assert.Equal(0xBB, bytes[1]);
             Assert.Equal(0xBF, bytes[2]);
+            Assert.Equal("hello-new", File.ReadAllText(path));
         }
         finally
         {
@@ -54,6 +60,54 @@ public class FileTextCodecTests
         Assert.True(FileTextCodec.TryReadLossless(utf16, out var utf16Text, out var utf16Encoding));
         Assert.Equal("hello", utf16Text);
         Assert.Equal(0xFF, utf16Encoding.GetPreamble()[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void partial_write_uses_same_handle_to_restore_or_reports_uncertainty(bool failRestore)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-enc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "a.cs");
+        var original = Encoding.UTF8.GetBytes("ABCDEFGHI");
+        var replacement = Encoding.UTF8.GetBytes("1234567890");
+        try
+        {
+            File.WriteAllBytes(path, original);
+            FileTextCodec.CompareWriteResult result;
+            using (var stream = new PartialWriteStream(path, failRestore))
+            {
+                result = FileTextCodec.CompareAndWrite(stream, original, replacement);
+            }
+            Assert.True(result.Matched);
+            Assert.False(result.Written);
+            Assert.Equal(failRestore, result.Uncertain);
+            Assert.IsType<IOException>(result.Error);
+            Assert.Equal(failRestore ? Encoding.UTF8.GetBytes("123DEFGHI") : original, File.ReadAllBytes(path));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private sealed class PartialWriteStream(string path, bool failRestore)
+        : FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)
+    {
+        private bool _failed;
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                base.Write(buffer[..3]);
+                throw new IOException("injected partial write");
+            }
+            if (failRestore) throw new IOException("injected restore failure");
+            base.Write(buffer);
+        }
     }
 }
 
@@ -221,7 +275,7 @@ public class FSharpSignatureFileTests
     }
 
     [Fact]
-    public void enumeration_fallback_includes_fsi_after_fs()
+    public async Task enumeration_fallback_checks_signature_before_implementation()
     {
         var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fsi-enum-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -237,8 +291,32 @@ public class FSharpSignatureFileTests
                 </Project>
                 """);
 
-            var names = CaptureNames(dir);
-            Assert.Equal(new[] { "Widget.fs", "Widget.fsi" }, names);
+            using var workspace = new AdhocWorkspace();
+            var projectId = ProjectId.CreateNewId();
+            var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(
+                projectId, VersionStamp.Create(), "Lib", "Lib", LanguageNames.FSharp,
+                filePath: Path.Combine(dir, "Lib.fsproj")));
+            Assert.True(workspace.TryApplyChanges(solution));
+            await using var loaded = new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+            var snapshot = WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch: 1, TrustedRoots.Create([dir]));
+            using var session = new WorkspaceSession(loaded, epoch: 1, fsharpSnapshot: snapshot);
+            var project = Assert.Single(snapshot.Projects);
+            var adapter = new DotNetMcp.FSharp.FSharpSymbolQueryService();
+            var (diagnostics, diagnosticError) = await adapter.GetProjectDiagnosticsAsync(session, project.ProjectId);
+            Assert.Null(diagnosticError);
+            Assert.Empty(diagnostics!.Page.Items);
+            var (resolved, resolveError) = await adapter.ResolveByNameAsync(session, "Widget.ping", project.ProjectId);
+            Assert.Null(resolveError);
+            Assert.NotNull(resolved);
+            Assert.Equal(new[] { "Widget.fsi", "Widget.fs" },
+                project.Documents.Select(d => Path.GetFileName(d.Path)).ToArray());
+
+            File.WriteAllText(Path.Combine(dir, "Widget.fs"), "module Widget\nlet ping () = \"wrong\"\n");
+            var broken = WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch: 2, TrustedRoots.Create([dir]));
+            using var brokenSession = new WorkspaceSession(loaded, epoch: 2, fsharpSnapshot: broken);
+            var (brokenDiagnostics, brokenError) = await adapter.GetProjectDiagnosticsAsync(brokenSession, project.ProjectId);
+            Assert.Null(brokenError);
+            Assert.Contains(brokenDiagnostics!.Page.Items, item => item.Severity == "Error");
         }
         finally
         {

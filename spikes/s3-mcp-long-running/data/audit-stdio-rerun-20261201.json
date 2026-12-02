@@ -1,0 +1,35 @@
+{
+  "client": "ModelContextProtocol 2.1.0, C# stdio",
+  "sdk": "10.0.303",
+  "targetRuntime": "net8.0",
+  "results": {
+    "timeout-60": {
+      "outcome": "error",
+      "elapsedMs": 60012,
+      "timeoutMs": 60000,
+      "sleepSeconds": 90,
+      "callerCancelled": true,
+      "exceptionType": "System.Threading.Tasks.TaskCanceledException",
+      "message": "A task was canceled."
+    },
+    "progress-60": {
+      "outcome": "error",
+      "elapsedMs": 60018,
+      "timeoutMs": 60000,
+      "sleepSeconds": 90,
+      "callerCancelled": true,
+      "progressReports": 59,
+      "exceptionType": "System.Threading.Tasks.TaskCanceledException",
+      "message": "A task was canceled.",
+      "note": "The caller configured this CancellationToken deadline; progress cannot extend it."
+    },
+    "no-caller-deadline": {
+      "outcome": "completed",
+      "timeoutMs": null,
+      "sleepSeconds": 90,
+      "callerCancelled": false,
+      "elapsedMs": 90074,
+      "text": "{\"ok\":true,\"sleptSeconds\":90}"
+    }
+  }
+}

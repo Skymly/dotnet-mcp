@@ -1,8 +1,15 @@
 using System.Text.RegularExpressions;
+using DotNetMcp.Core;
+using DotNetMcp.Server;
+using Xunit.Abstractions;
 namespace DotNetMcp.Tests;
 
 public class ReadmeInstallSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public ReadmeInstallSeamTests(ITestOutputHelper output) => _output = output;
+
     [Fact]
     public void quick_start_leads_with_published_dnx()
     {
@@ -100,10 +107,28 @@ public class ReadmeInstallSeamTests
     }
 
     [Fact]
-    public void readme_tables_and_agent_loop_are_structured()
+    public async Task readme_tables_and_agent_loop_are_structured()
     {
         var english = English(File.ReadAllText(Path.Combine(FindRepoRoot(), "README.md")));
         var tables = MarkdownTables(english);
+        await using var fx = new InProcessMcpFixture(TrustedRoots.Create([Path.GetTempPath()]));
+        var registered = (await fx.Client.ListToolsAsync()).Select(tool => tool.Name)
+            .OrderBy(name => name, StringComparer.Ordinal).ToArray();
+        AssertTables(tables, registered);
+        _output.WriteLine($"Registered tools ({registered.Length}): {string.Join(", ", registered)}");
+        _output.WriteLine($"Budget defaults: {string.Join("; ", tables[1].Skip(1).Select(row => $"{row[0]}={row[1]}ms"))}");
+        Assert.ThrowsAny<Exception>(() => AssertTables(MarkdownTables(english.Replace(
+            "`symbol_members` ·", "`symbol_memberz` ·", StringComparison.Ordinal)), registered));
+        Assert.ThrowsAny<Exception>(() => AssertTables(MarkdownTables(english.Replace(
+            "| 5000 | Single-project", "| 17 | Single-project", StringComparison.Ordinal)), registered));
+
+        var loop = english.Split('\n').First(l => l.StartsWith("Typical agent loop:", StringComparison.Ordinal));
+        var names = Regex.Matches(loop, "`([a-z_]+)`").Select(m => m.Groups[1].Value).Where(n => n.Contains('_')).ToArray();
+        Assert.Equal(new[] { "workspace_open", "workspace_status", "symbol_resolve" }, names);
+    }
+
+    private static void AssertTables(List<string[][]> tables, string[] registered)
+    {
         Assert.Equal(2, tables.Count);
 
         var tools = tables[0];
@@ -114,12 +139,7 @@ public class ReadmeInstallSeamTests
         var toolNames = tools.Skip(1)
             .SelectMany(row => Regex.Matches(row[1], "`([^`]+)`").Select(m => m.Groups[1].Value))
             .ToArray();
-        Assert.Equal(33, toolNames.Length);
-        Assert.Contains("workspace_open", toolNames);
-        Assert.Contains("symbol_resolve_at", toolNames);
-        Assert.Contains("symbol_source", toolNames);
-        Assert.Contains("symbol_apply_refactoring", toolNames);
-        Assert.Contains("xaml_diagnostics", toolNames);
+        Assert.Equal(registered, toolNames.OrderBy(name => name, StringComparer.Ordinal).ToArray());
 
         var budgets = tables[1];
         Assert.Equal(new[] { "Environment variable", "Default", "Use" }, budgets[0]);
@@ -129,10 +149,17 @@ public class ReadmeInstallSeamTests
             Assert.Matches("^`DOTNET_MCP_BUDGET_[A-Z0-9_]+`$", row[0]);
             Assert.True(int.TryParse(row[1], out var ms) && ms > 0, row[1]);
         }
-
-        var loop = english.Split('\n').First(l => l.StartsWith("Typical agent loop:", StringComparison.Ordinal));
-        var names = Regex.Matches(loop, "`([a-z_]+)`").Select(m => m.Groups[1].Value).Where(n => n.Contains('_')).ToArray();
-        Assert.Equal(new[] { "workspace_open", "workspace_status", "symbol_resolve" }, names);
+        var defaults = SoftBudgetOptions.Default;
+        var expected = new Dictionary<string, int>
+        {
+            [SoftBudgetOptions.SingleProjectCompileEnvName] = (int)defaults.SingleProjectCompile.TotalMilliseconds,
+            [SoftBudgetOptions.FindRefsScopedEnvName] = (int)defaults.FindRefsScoped.TotalMilliseconds,
+            [SoftBudgetOptions.FindRefsEntireSolutionEnvName] = (int)defaults.FindRefsEntireSolution.TotalMilliseconds,
+            [SoftBudgetOptions.BatchDiagnosticsEnvName] = (int)defaults.BatchDiagnostics.TotalMilliseconds,
+            [SoftBudgetOptions.FixAllProjectEnvName] = (int)defaults.FixAllProject.TotalMilliseconds
+        };
+        var actual = budgets.Skip(1).ToDictionary(row => row[0].Trim('`'), row => int.Parse(row[1]));
+        Assert.Equal(expected.OrderBy(p => p.Key), actual.OrderBy(p => p.Key));
     }
     [Fact]
     public void readme_test_command_lock_note_and_chinese_pack_match_english()

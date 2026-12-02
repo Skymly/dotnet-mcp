@@ -1,6 +1,6 @@
 # Spike S8 结论：CodeRefactoring 宿主技术路线
 
-验证环境：Roslyn **5.6.0**、`Microsoft.CodeAnalysis.CSharp.Features` + `VisualBasic.Features`、AdhocWorkspace、Windows、.NET 10。测试：`dotnet test` 于本目录（3/3 通过）。
+历史验证环境：Roslyn **5.6.0**、`Microsoft.CodeAnalysis.CSharp.Features` + `VisualBasic.Features`、AdhocWorkspace、Windows、.NET 10（3/3）。从 `spikes/s8-refactoring` 运行：`dotnet test src/S8.Verification/S8.Verification.csproj -c Release`。
 
 ## 总览推荐
 
@@ -14,7 +14,7 @@
 
 **产品含义**：P0/P1 走 Features 反射宿主，不引入 VisualStudio.Workspace。VB 用同一合同、另一程序集。F# 无此宿主 → `RefactoringLanguageNotSupported`。
 
-**P0 演示环**：C# public 字段标识符处的 first-party Encapsulate field（或产生 `get`/`set`/PascalCase 属性的等价重构）。Preview 前后磁盘相等。
+**P0 演示环**：C# public 字段标识符处的 first-party Encapsulate field。Preview 前后磁盘相等；验证要求 `Count` 是带 getter/setter 的 `Int32` 属性，且 `Caller.Read` 实际绑定该属性。
 
 ## 逐题结论
 
@@ -22,7 +22,7 @@
 
 **可以。** `RefactorApp.Widget.count` public 字段上，无参 `CodeRefactoringProvider` 能列出至少一条可应用 action；应用到新 `Solution` 后文本引入属性形态，磁盘不变。
 
-VB `Public count As Integer` 同一发现规则也能列出并应用至少一条会改文本的 action。
+先前 VB 结果仅验证了文本变化，不能证明字段封装。现固定版本通过 `Microsoft.CodeAnalysis.Features` 中的共享 Encapsulate provider，在 C# 和 VB 上验证属性及 Caller 语义，再回读临时文件。
 
 ### Q2 — 完整 MEF 是否必要
 

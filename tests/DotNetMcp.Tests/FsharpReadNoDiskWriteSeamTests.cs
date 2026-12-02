@@ -54,6 +54,13 @@ public class FsharpReadNoDiskWriteSeamTests
             Assert.True(refs.IsError is not true, InProcessMcpFixture.TextOf(refs));
 
             var ping = await ResolvePingAsync(fx, handle);
+            var source = await fx.Client.CallToolAsync(
+                "symbol_source",
+                new Dictionary<string, object?> { ["handle"] = ping });
+            Assert.True(source.IsError is not true, InProcessMcpFixture.TextOf(source));
+            var declaration = Assert.Single(InProcessMcpFixture.Deserialize<SymbolSourceResultDto>(source).Declarations);
+            Assert.Equal("let ping () = \"fs\"", declaration.Text);
+            Assert.False(declaration.Truncated);
             var preview = await fx.Client.CallToolAsync(
                 "symbol_preview_rename",
                 new Dictionary<string, object?> { ["handle"] = ping, ["newName"] = "pong" });

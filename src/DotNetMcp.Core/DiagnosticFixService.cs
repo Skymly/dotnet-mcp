@@ -12,7 +12,6 @@ public sealed class DiagnosticFixService
 {
     private readonly LanguageAdapters _languages;
     private readonly SoftBudgetOptions _budgets;
-    private readonly ActionIndexLedger _listedEpochs = new();
 
     public DiagnosticFixService(LanguageAdapters? languages = null, SoftBudgetOptions? budgets = null)
     {
@@ -39,13 +38,13 @@ public sealed class DiagnosticFixService
             return (null, error);
         }
 
-        var actions = await CollectActionsAsync(document!, diagnostic!, cancellationToken).ConfigureAwait(false);
+        var actions = await CollectTaggedActionsAsync(document!, diagnostic!, cancellationToken).ConfigureAwait(false);
+        var locator = FixLocator(document!, diagnostic!);
         var items = actions
-            .Select((action, index) => new DiagnosticFixItem(index, action.Title, action.EquivalenceKey))
+            .Select((action, index) => new DiagnosticFixItem(
+                index, ActionReceipt.Create(session.Epoch, "diagnostics", locator, index, action),
+                action.Action.Title, action.Action.EquivalenceKey))
             .ToArray();
-        _listedEpochs.Remember(
-            FixLocator(projectId, diagnosticId, filePath, line, column, endLine, endColumn),
-            session.Epoch);
         return (new DiagnosticFixListSuccess(items), null);
     }
 
@@ -59,6 +58,7 @@ public sealed class DiagnosticFixService
         int? endLine,
         int? endColumn,
         int fixIndex,
+        string? actionId,
         string? scope = null,
         CancellationToken cancellationToken = default)
     {
@@ -76,16 +76,7 @@ public sealed class DiagnosticFixService
             return (null, error);
         }
 
-        if (_listedEpochs.SnapshotMoved(
-                FixLocator(projectId, diagnosticId, filePath, line, column, endLine, endColumn),
-                session.Epoch))
-        {
-            return (null, new FixListEpochMismatchError(
-                $"fixIndex {fixIndex} was listed at a different workspace epoch than {session.Epoch}.",
-                "Call diagnostics_list_fixes again and pass a fixIndex from that list."));
-        }
-
-        var actions = await CollectActionsAsync(document!, diagnostic!, cancellationToken).ConfigureAwait(false);
+        var actions = await CollectTaggedActionsAsync(document!, diagnostic!, cancellationToken).ConfigureAwait(false);
         if (fixIndex < 0 || fixIndex >= actions.Count)
         {
             return (null, new FixIndexOutOfRangeError(
@@ -93,7 +84,15 @@ public sealed class DiagnosticFixService
                 "Call diagnostics_list_fixes and pass a fixIndex from that list."));
         }
 
-        var chosen = actions[fixIndex];
+        var selected = actions[fixIndex];
+        var expected = ActionReceipt.Create(session.Epoch, "diagnostics", FixLocator(document!, diagnostic!), fixIndex, selected);
+        if (!string.Equals(actionId, expected, StringComparison.Ordinal))
+        {
+            return (null, new FixListEpochMismatchError(
+                "The actionId does not match this fix at the current workspace epoch.",
+                "Call diagnostics_list_fixes again and pass the fixIndex and actionId from the same row."));
+        }
+        var chosen = selected.Action;
         Solution? changed;
         if (normalizedScope == DiagnosticFixScopes.Document || normalizedScope == DiagnosticFixScopes.Project)
         {
@@ -107,7 +106,8 @@ public sealed class DiagnosticFixService
             if (normalizedScope == DiagnosticFixScopes.Project)
             {
                 var (projectSolution, projectError) = await ApplyProjectScopeAsync(
-                        document!, diagnostic!.Id, chosen.EquivalenceKey, cancellationToken)
+                        document!, diagnostic!.Id, selected.Provider, chosen.EquivalenceKey,
+                        CodeActionDocuments.GetProviders<CodeFixProvider>(document!.Project.Language), cancellationToken)
                     .ConfigureAwait(false);
                 if (projectError is not null)
                 {
@@ -119,7 +119,7 @@ public sealed class DiagnosticFixService
             else
             {
                 var (documentSolution, documentError) = await ApplyDocumentScopeAsync(
-                        document!, diagnostic!.Id, chosen.EquivalenceKey, cancellationToken)
+                        document!, diagnostic!.Id, selected.Provider, chosen.EquivalenceKey, cancellationToken)
                     .ConfigureAwait(false);
                 if (documentError is not null)
                 {
@@ -167,23 +167,9 @@ public sealed class DiagnosticFixService
             InvalidatedHandles: []), null);
     }
 
-    private static string FixLocator(
-        string projectId,
-        string diagnosticId,
-        string? filePath,
-        int? line,
-        int? column,
-        int? endLine,
-        int? endColumn) =>
-        string.Join(
-            '\u001f',
-            projectId,
-            diagnosticId,
-            filePath ?? string.Empty,
-            line?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
-            column?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
-            endLine?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
-            endColumn?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
+    private static string FixLocator(Document document, Diagnostic diagnostic) =>
+        string.Join('\u001f', document.Project.Id.Id.ToString("D"), document.Id.Id.ToString("D"),
+            diagnostic.Id, diagnostic.Location.SourceSpan.Start, diagnostic.Location.SourceSpan.Length);
 
     private async Task<(Document? Document, Diagnostic? Diagnostic, SymbolQueryError? Error)> ResolveOccurrenceAsync(
         IWorkspaceSession session,
@@ -331,27 +317,7 @@ public sealed class DiagnosticFixService
         return true;
     }
 
-    private static bool PathsEqual(string? left, string? right)
-    {
-        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
-        {
-            return false;
-        }
-
-        return string.Equals(NormalizePath(left), NormalizePath(right), StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizePath(string path)
-    {
-        try
-        {
-            return Path.GetFullPath(path);
-        }
-        catch (Exception)
-        {
-            return path.Replace('/', Path.DirectorySeparatorChar);
-        }
-    }
+    private static bool PathsEqual(string? left, string? right) => PositionPaths.Equal(left, right);
 
     private static string NormalizeScope(string? scope, out SymbolQueryError? error)
     {
@@ -382,23 +348,27 @@ public sealed class DiagnosticFixService
         return DiagnosticFixScopes.Occurrence;
     }
 
-    private static Task<IReadOnlyList<CodeAction>> CollectActionsAsync(
-        Document document,
-        Diagnostic diagnostic,
-        CancellationToken cancellationToken) =>
-        CollectActionsAsync(
-            document,
-            diagnostic,
-            CodeActionDocuments.GetProviders<CodeFixProvider>(document.Project.Language),
-            cancellationToken);
-
     internal static async Task<IReadOnlyList<CodeAction>> CollectActionsAsync(
         Document document,
         Diagnostic diagnostic,
         IReadOnlyList<CodeFixProvider> providers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        (await CollectTaggedActionsAsync(document, diagnostic, providers, cancellationToken).ConfigureAwait(false))
+            .Select(item => item.Action).ToArray();
+
+    private static Task<IReadOnlyList<CollectedCodeAction>> CollectTaggedActionsAsync(
+        Document document, Diagnostic diagnostic, CancellationToken cancellationToken) =>
+        CollectTaggedActionsAsync(document, diagnostic,
+            CodeActionDocuments.GetProviders<CodeFixProvider>(document.Project.Language), cancellationToken);
+
+    private static async Task<IReadOnlyList<CollectedCodeAction>> CollectTaggedActionsAsync(
+        Document document,
+        Diagnostic diagnostic,
+        IReadOnlyList<CodeFixProvider> providers,
+        CancellationToken cancellationToken,
+        bool throwOnProviderFailure = false)
     {
-        var tagged = new List<(string ProviderId, CodeAction Action)>();
+        var tagged = new List<CollectedCodeAction>();
         foreach (var provider in providers)
         {
             if (!provider.FixableDiagnosticIds.Contains(diagnostic.Id))
@@ -406,7 +376,7 @@ public sealed class DiagnosticFixService
                 continue;
             }
 
-            var providerId = provider.GetType().FullName ?? provider.GetType().Name;
+            var providerId = CollectedCodeAction.ProviderId(provider);
             try
             {
                 var context = new CodeFixContext(
@@ -416,130 +386,162 @@ public sealed class DiagnosticFixService
                     {
                         foreach (var flat in CodeActionDocuments.Flatten(action))
                         {
-                            tagged.Add((providerId, flat));
+                            tagged.Add(new CollectedCodeAction(providerId, flat));
                         }
                     },
                     cancellationToken);
                 await provider.RegisterCodeFixesAsync(context).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception) when (!throwOnProviderFailure)
             {
                 // Skip providers that require a full IDE host.
             }
         }
 
         return tagged
-            .DistinctBy(item => (item.ProviderId, item.Action.Title, item.Action.EquivalenceKey))
+            .DistinctBy(item => (item.Provider, item.Action.Title, item.Action.EquivalenceKey))
             .OrderBy(item => item.Action.Title, StringComparer.Ordinal)
             .ThenBy(item => item.Action.EquivalenceKey ?? string.Empty, StringComparer.Ordinal)
-            .ThenBy(item => item.ProviderId, StringComparer.Ordinal)
-            .Select(item => item.Action)
+            .ThenBy(item => item.Provider, StringComparer.Ordinal)
             .ToArray();
     }
+
+    internal static IReadOnlyList<CodeFixProvider> ProvidersForSelection(
+        IReadOnlyList<CodeFixProvider> providers, string providerId) =>
+        providers.Where(provider => CollectedCodeAction.ProviderId(provider) == providerId).ToArray();
 
     private static async Task<(Solution? Solution, SymbolQueryError? Error)> ApplyDocumentScopeAsync(
         Document document,
         string diagnosticId,
+        string providerId,
         string equivalenceKey,
         CancellationToken cancellationToken)
     {
         var currentSolution = document.Project.Solution;
         var currentDocId = document.Id;
-        var applied = false;
         const int cap = 32;
-        var skipped = new HashSet<(int Start, int Length)>();
+        var providers = ProvidersForSelection(
+            CodeActionDocuments.GetProviders<CodeFixProvider>(document.Project.Language), providerId);
+        if (providers.Count == 0)
+        {
+            return (null, new FixApplyFailedError(
+                "The selected CodeFix provider is no longer available.",
+                "Call diagnostics_list_fixes again and select a current fix."));
+        }
 
-        for (var i = 0; i < cap; i++)
+        for (var applied = 0; ;)
         {
             var currentDoc = currentSolution.GetDocument(currentDocId);
             if (currentDoc is null)
             {
-                break;
+                return (null, new FixApplyFailedError(
+                    "The document is unavailable during Fix all.",
+                    "Call diagnostics_list_fixes again and select a current fix."));
             }
 
             var compilation = await currentDoc.Project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
             var tree = await currentDoc.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
             if (compilation is null || tree is null)
             {
-                break;
+                return (null, new FixApplyFailedError(
+                    "The document compilation is unavailable during Fix all.",
+                    "Restore the project compilation and retry."));
             }
 
-            var nextOccurrence = compilation.GetDiagnostics()
+            var occurrences = compilation.GetDiagnostics(cancellationToken)
                 .Where(d => d.Location.SourceTree == tree &&
-                            string.Equals(d.Id, diagnosticId, StringComparison.Ordinal) &&
-                            !skipped.Contains((d.Location.SourceSpan.Start, d.Location.SourceSpan.Length)))
+                            string.Equals(d.Id, diagnosticId, StringComparison.Ordinal))
                 .OrderByDescending(d => d.Location.SourceSpan.Start)
-                .FirstOrDefault();
-            if (nextOccurrence is null)
+                .ToArray();
+            Solution? next = null;
+            foreach (var occurrence in occurrences)
             {
-                break;
+                IReadOnlyList<CollectedCodeAction> actions;
+                try
+                {
+                    actions = await CollectTaggedActionsAsync(
+                        currentDoc, occurrence, providers, cancellationToken, throwOnProviderFailure: true)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    return (null, ProviderThrew(providerId, ex.GetType().Name));
+                }
+                foreach (var action in actions.Where(a =>
+                    string.Equals(a.Action.EquivalenceKey, equivalenceKey, StringComparison.Ordinal)))
+                {
+                    var result = await CodeActionDocuments.ApplyActionAsync(action.Action, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (result.ProviderExceptionType is not null)
+                    {
+                        return (null, ProviderThrew(action.Action.Title, result.ProviderExceptionType));
+                    }
+                    if (result.Solution is not null &&
+                        await HasDocumentChangesAsync(currentSolution, result.Solution, cancellationToken).ConfigureAwait(false))
+                    {
+                        next = result.Solution;
+                        break;
+                    }
+                }
+                if (next is not null)
+                {
+                    break;
+                }
             }
 
-            var actions = await CollectActionsAsync(currentDoc, nextOccurrence, cancellationToken).ConfigureAwait(false);
-            var match = actions.FirstOrDefault(a =>
-                string.Equals(a.EquivalenceKey, equivalenceKey, StringComparison.Ordinal));
-            if (match is null)
-            {
-                skipped.Add((nextOccurrence.Location.SourceSpan.Start, nextOccurrence.Location.SourceSpan.Length));
-                continue;
-            }
-
-            var actionResult = await CodeActionDocuments.ApplyActionAsync(match, cancellationToken).ConfigureAwait(false);
-            if (actionResult.ProviderExceptionType is not null)
-            {
-                return (null, ProviderThrew(match.Title, actionResult.ProviderExceptionType));
-            }
-
-            var next = actionResult.Solution;
             if (next is null)
             {
-                skipped.Add((nextOccurrence.Location.SourceSpan.Start, nextOccurrence.Location.SourceSpan.Length));
-                continue;
+                return (applied > 0 ? currentSolution : null, null);
             }
-
+            if (applied == cap)
+            {
+                return (null, new FixAllBudgetExceededError(
+                    $"Document-scope Fix all stopped after its fixed cap of {cap} applications.",
+                    "That cap is not configurable. Retry with scope=occurrence for the remaining diagnostics."));
+            }
             currentSolution = next;
-            applied = true;
+            applied++;
         }
-
-        var leftover = await DocumentHasRemainingAsync(
-                currentSolution.GetDocument(currentDocId), diagnosticId, cancellationToken)
-            .ConfigureAwait(false);
-        if (leftover)
-        {
-            return (null, new FixAllBudgetExceededError(
-                $"Document-scope Fix all stopped after its fixed cap of {cap} applications.",
-                "That cap is not configurable. Retry with scope=occurrence for the remaining diagnostics."));
-        }
-
-        return (applied ? currentSolution : null, null);
     }
 
-    private static async Task<bool> DocumentHasRemainingAsync(
-        Document? document,
-        string diagnosticId,
+    private static async Task<bool> HasDocumentChangesAsync(
+        Solution before,
+        Solution after,
         CancellationToken cancellationToken)
     {
-        if (document is null)
+        foreach (var project in after.GetChanges(before).GetProjectChanges())
         {
-            return false;
+            if (project.GetAddedDocuments().Any() || project.GetRemovedDocuments().Any())
+            {
+                return true;
+            }
+            foreach (var id in project.GetChangedDocuments())
+            {
+                var oldText = await before.GetDocument(id)!.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                var newText = await after.GetDocument(id)!.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                if (!oldText.ContentEquals(newText))
+                {
+                    return true;
+                }
+            }
         }
-
-        var compilation = await document.Project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-        var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
-        if (compilation is null || tree is null)
-        {
-            return false;
-        }
-
-        return compilation.GetDiagnostics().Any(d =>
-            d.Location.SourceTree == tree &&
-            string.Equals(d.Id, diagnosticId, StringComparison.Ordinal));
+        return false;
     }
 
-    private async Task<(Solution? Solution, SymbolQueryError? Error)> ApplyProjectScopeAsync(
+    internal async Task<(Solution? Solution, SymbolQueryError? Error)> ApplyProjectScopeAsync(
         Document document,
         string diagnosticId,
+        string providerId,
         string equivalenceKey,
+        IReadOnlyList<CodeFixProvider> providers,
         CancellationToken cancellationToken)
     {
         var currentSolution = document.Project.Solution;
@@ -548,6 +550,13 @@ public sealed class DiagnosticFixService
         var deadline = DateTime.UtcNow + _budgets.FixAllProject;
         var cap = Math.Max(1, _budgets.FixAllProjectMaxApplications);
         var skipped = new HashSet<(DocumentId DocumentId, int Start, int Length)>();
+        var selectedProviders = ProvidersForSelection(providers, providerId);
+        if (selectedProviders.Count == 0)
+        {
+            return (null, new FixApplyFailedError(
+                "The selected CodeFix provider is no longer available.",
+                "Call diagnostics_list_fixes again and select a current fix."));
+        }
 
         while (applied < cap)
         {
@@ -601,9 +610,23 @@ public sealed class DiagnosticFixService
                 break;
             }
 
-            var actions = await CollectActionsAsync(nextDoc, nextOccurrence, cancellationToken).ConfigureAwait(false);
-            var match = actions.FirstOrDefault(a =>
-                string.Equals(a.EquivalenceKey, equivalenceKey, StringComparison.Ordinal));
+            IReadOnlyList<CollectedCodeAction> actions;
+            try
+            {
+                actions = await CollectTaggedActionsAsync(
+                    nextDoc, nextOccurrence, selectedProviders, cancellationToken, throwOnProviderFailure: true)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return (null, ProviderThrew(providerId, ex.GetType().Name));
+            }
+            var match = actions.Select(action => action.Action).FirstOrDefault(action =>
+                string.Equals(action.EquivalenceKey, equivalenceKey, StringComparison.Ordinal));
             if (match is null)
             {
                 skipped.Add((nextDoc.Id, nextOccurrence.Location.SourceSpan.Start, nextOccurrence.Location.SourceSpan.Length));

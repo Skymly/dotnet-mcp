@@ -50,7 +50,38 @@ public sealed partial class FSharpSymbolQueryService
                 "Feed filePath from project_diagnostics / symbol_find_references / symbol_goto_definition verbatim, or check workspace_list_projects for the right projectId."));
         }
 
-        var (project, document) = matches[0];
+        var views = new List<(SymbolResolveAtSuccess? Success, SymbolQueryError? Error)>();
+        foreach (var (project, document) in matches)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            views.Add(await ResolveAtViewAsync(session, project, document, line, column, cancellationToken)
+                .ConfigureAwait(false));
+        }
+
+        if (views.Count == 1 ||
+            (views.All(view => view.Success is not null) &&
+             views.Select(view => view.Success!.Handle).Distinct(StringComparer.Ordinal).Count() == 1) ||
+            (views[0].Error is { } firstError &&
+             views.All(view => Equals(view.Error, firstError))))
+        {
+            return views[0];
+        }
+
+        var ids = string.Join(", ", matches.Select(match => match.Project.ProjectId)
+            .Distinct(StringComparer.OrdinalIgnoreCase));
+        return (null, new SymbolAmbiguousError(
+            $"F# position ({line},{column}) has incompatible bindings in projectId(s): {ids}.",
+            "Pass projectId to select the intended project view."));
+    }
+
+    private async Task<(SymbolResolveAtSuccess? Success, SymbolQueryError? Error)> ResolveAtViewAsync(
+        IWorkspaceSession session,
+        FSharpProjectSnapshot project,
+        FSharpDocumentSnapshot document,
+        int line,
+        int column,
+        CancellationToken cancellationToken)
+    {
         var text = document.Text;
         var lineCount = LineCountOf(text);
         if (line < 1 || line > lineCount || column < 1)
@@ -96,6 +127,27 @@ public sealed partial class FSharpSymbolQueryService
         var item = MatchCatalog(catalog, hit.Symbol);
         if (item is null)
         {
+            foreach (var dependency in DependencyScope(session.FSharpSnapshot, project).Skip(1))
+            {
+                var upstream = await CatalogAsync(
+                    session.FSharpSnapshot, dependency, session.FSharpSnapshot.Epoch, cancellationToken)
+                    .ConfigureAwait(false);
+                var candidate = MatchCatalog(FlattenCatalog(upstream).ToList(), hit.Symbol);
+                if (candidate is null)
+                {
+                    continue;
+                }
+                if (item is not null && ToSuccess(item).Handle != ToSuccess(candidate).Handle)
+                {
+                    return (null, new SymbolAmbiguousError(
+                        $"F# symbol at ({line},{column}) matches multiple defining projects.",
+                        "Pass a projectId that identifies the intended project view."));
+                }
+                item = candidate;
+            }
+        }
+        if (item is null)
+        {
             var enclosing = EnclosingCatalogMember(catalog, uses, document.Path, line, fcsColumn);
             var display = hit.Symbol.DisplayName;
             return (null, new SymbolNotAddressableError(
@@ -109,13 +161,13 @@ public sealed partial class FSharpSymbolQueryService
         }
 
         var success = ToSuccess(item);
-        var (start, length) = ToSpan(text, hit.Range);
+        var span = ToUseSpan(text, hit.Range, hit.Symbol);
         var matched = new MatchedIdentifier(
-            hit.Range.StartLine,
-            hit.Range.StartColumn + 1,
-            hit.Range.EndLine,
-            hit.Range.EndColumn + 1,
-            text.Substring(start, length));
+            span.Line,
+            span.Column,
+            span.EndLine,
+            span.EndColumn,
+            text.Substring(span.Start, span.Length));
         var resolvedFrom = hit.IsFromDefinition
             ? SymbolResolveFrom.Declaration
             : SymbolResolveFrom.Reference;

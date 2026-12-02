@@ -14,8 +14,8 @@ public interface IWorkspaceEditWriter
     bool PathExists(string path);
 
     /// <summary>
-    /// Match OldText, then WriteSuppression → write declared paths → backfill → Epoch++ as one outcome.
-    /// Failure writes nothing and must not suppress. No previewId, kind, or TTL.
+    /// Compare and write declared paths for the expected epoch, then publish a new snapshot.
     /// </summary>
-    WorkspaceEditOutcome<long> WriteDeclaredPaths(IReadOnlyList<WorkspaceEditDocument> documents);
+    WorkspaceEditOutcome<long> WriteDeclaredPaths(
+        IReadOnlyList<WorkspaceEditDocument> documents, long expectedEpoch, CancellationToken cancellationToken = default);
 }

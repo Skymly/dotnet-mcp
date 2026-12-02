@@ -1,5 +1,7 @@
 # Spike S5 结论：MAUI XAML 技术路线
 
+2026-12-01 注：以下结果来自旧的 2006 XAML 指令命名空间 fixture；现有 fixture 已改为 2009 命名空间并启用严格 XAML 编译及 XC0022 错误，以下历史数据并非对新版 fixture 的测量。
+
 验证环境：.NET 10、`maui-windows` **10.0.20**、`Microsoft.Maui.Controls` 10.0.20、Roslyn MSBuildWorkspace 5.6.0、Windows。测试：`dotnet test` 于本目录（2/2 通过）。
 
 ## 总览推荐

@@ -26,7 +26,8 @@ internal sealed class ScenarioRunner
     public async Task<WorkspaceCase?> OpenWorkspaceAsync(
         McpBenchHost host,
         string name,
-        string path)
+        string path,
+        bool restoreFixture = false)
     {
         if (!File.Exists(path))
         {
@@ -53,6 +54,12 @@ internal sealed class ScenarioRunner
         _sampler.BeginScenario();
         try
         {
+            if (restoreFixture)
+            {
+                await WorkspacePrep.RestoreFixtureAsync(path, _options.ReadyTimeout).ConfigureAwait(false);
+                _sampler.BeginScenario();
+            }
+
             var (returnMs, status, readyMs) = await WorkspacePrep
                 .OpenUntilReadyAsync(host, path, _options.ReadyTimeout)
                 .ConfigureAwait(false);
@@ -156,6 +163,10 @@ internal sealed class ScenarioRunner
                 var result = await workspace.Host.CallAsync(tool, args).ConfigureAwait(false);
                 watch.Stop();
                 last = ToolObservation.From(result);
+                if (last.Error is not null)
+                {
+                    break;
+                }
             }
             catch (Exception ex)
             {
@@ -226,8 +237,13 @@ internal sealed class ScenarioRunner
                     .ToArray();
                 var results = await Task.WhenAll(tasks).ConfigureAwait(false);
                 watch.Stop();
-                last = ToolObservation.From(results[^1]);
-                payloads.Add(results.Sum(r => ToolObservation.From(r).PayloadBytes));
+                var observations = results.Select(ToolObservation.From).ToArray();
+                last = observations.FirstOrDefault(o => o.Error is not null) ?? observations[^1];
+                if (last.Error is not null)
+                {
+                    break;
+                }
+                payloads.Add(observations.Sum(o => o.PayloadBytes));
             }
             catch (Exception ex)
             {
@@ -375,6 +391,14 @@ internal sealed class ScenarioRunner
         }
 
         return _report.Gates.Any(g => g.Status == "fail") ? 1 : 0;
+    }
+
+    internal void RecordRequiredSetupFailure(string workspace, string id, string tool, string error)
+    {
+        if (Accepts(id))
+        {
+            AddScenario(id, tool, "project", workspace, true, BudgetClass.SingleProject, [], [], [], null, error);
+        }
     }
 
     private void RecordOneShot(

@@ -149,6 +149,7 @@ public class ProjectListGeneratedSourcesSeamTests
 
             var stale = DotNetMcp.Core.GeneratedSourcesPageCursor.Encode(
                 epoch: 999_999,
+                projectId: projectId,
                 assemblyName: "CustomGenerator",
                 typeFullName: "CustomGenerator.MarkerGenerator",
                 offset: 0,

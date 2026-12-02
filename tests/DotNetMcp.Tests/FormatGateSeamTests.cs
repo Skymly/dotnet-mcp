@@ -74,24 +74,29 @@ public class FormatGateSeamTests
         Assert.Contains("**/obj/**", excludes);
     }
 
-    [Fact]
-    public async Task ci_format_command_rejects_a_badly_formatted_file_and_accepts_a_clean_one()
+    [Theory]
+    [InlineData("src")]
+    [InlineData("tests/DotNetMcp.Tests")]
+    [InlineData("benches")]
+    public async Task ci_format_command_rejects_a_badly_formatted_file_and_accepts_a_clean_one(string relativeDirectory)
     {
         var arguments = CiFormatArguments();
         var folder = Path.Combine(Path.GetTempPath(), "dotnet-mcp-format-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Path.Combine(folder, "src"));
+        var directory = Directory.CreateDirectory(Path.Combine(folder, relativeDirectory)).FullName;
         try
         {
             File.Copy(Path.Combine(FindRepoRoot(), ".editorconfig"), Path.Combine(folder, ".editorconfig"));
-            var source = Path.Combine(folder, "src", "Sample.cs");
+            var source = Path.Combine(directory, "Sample.cs");
 
             // Brace on the same line as the declaration. Explicit \n so the verdict does not depend on how
             // this test file was checked out.
             File.WriteAllText(source, string.Join("\n", "namespace Sample;", "", "public class Widget    {", "}", ""));
             var rejected = await RunAsync(folder, arguments);
             Assert.True(
-                rejected.ExitCode != 0,
+                rejected.ExitCode == 2,
                 "The format gate accepted a badly formatted file; it is not checking anything. Output: " + rejected.Output);
+            Assert.Contains("Sample.cs", rejected.Output, StringComparison.Ordinal);
+            Assert.Contains("error WHITESPACE:", rejected.Output, StringComparison.Ordinal);
 
             File.WriteAllText(source, string.Join("\n", "namespace Sample;", "", "public class Widget", "{", "}", ""));
             var accepted = await RunAsync(folder, arguments);

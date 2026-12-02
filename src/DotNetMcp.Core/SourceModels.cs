@@ -1,3 +1,5 @@
+using Microsoft.CodeAnalysis.Text;
+
 namespace DotNetMcp.Core;
 
 /// <summary>
@@ -54,6 +56,7 @@ public static class SymbolSourceText
         var truncatedAny = false;
         foreach (var slice in slices)
         {
+            var sourceText = SourceText.From(slice.FullText);
             var fullLength = Math.Max(0, slice.End - slice.Start);
             string text;
             var truncated = false;
@@ -71,23 +74,23 @@ public static class SymbolSourceText
             }
             else
             {
-                end = LineBoundaryEnd(slice.FullText, slice.Start, slice.End, remaining);
+                end = LineBoundaryEnd(sourceText, slice.Start, slice.End, remaining);
                 text = slice.FullText.Substring(slice.Start, end - slice.Start);
                 truncated = true;
                 budgetExhausted = true;
             }
 
             truncatedAny |= truncated;
-            var (line, column) = LineColumn(slice.FullText, slice.Start);
-            var (endLine, endColumn) = LineColumn(slice.FullText, end);
+            var startPosition = sourceText.Lines.GetLinePosition(slice.Start);
+            var endPosition = sourceText.Lines.GetLinePosition(end);
             declarations.Add(new SymbolSourceDeclaration(
                 slice.Origin,
                 slice.Generator,
                 slice.FilePath,
-                line,
-                column,
-                endLine,
-                endColumn,
+                startPosition.Line + 1,
+                startPosition.Character + 1,
+                endPosition.Line + 1,
+                endPosition.Character + 1,
                 text,
                 truncated));
         }
@@ -106,50 +109,9 @@ public static class SymbolSourceText
     /// the position after a newline; a CRLF pair is a single boundary, so the
     /// cut never leaves a lone '\r'.
     /// </summary>
-    private static int LineBoundaryEnd(string text, int start, int end, int maxLength)
+    private static int LineBoundaryEnd(SourceText text, int start, int end, int maxLength)
     {
-        var limit = Math.Min(end, start + Math.Max(0, maxLength));
-        var cut = start;
-        var i = start;
-        while (i < limit)
-        {
-            if (text[i] == '\r' && i + 1 < end && text[i + 1] == '\n')
-            {
-                if (i + 2 <= limit)
-                {
-                    cut = i + 2;
-                }
-
-                i += 2;
-                continue;
-            }
-
-            if (text[i] is '\r' or '\n')
-            {
-                cut = i + 1;
-            }
-
-            i++;
-        }
-
-        return cut;
-    }
-
-    /// <summary>1-based (line, column) of an offset, counting UTF-16 code units.</summary>
-    private static (int Line, int Column) LineColumn(string text, int offset)
-    {
-        offset = Math.Min(offset, text.Length);
-        var line = 1;
-        var lineStart = 0;
-        for (var i = 0; i < offset; i++)
-        {
-            if (text[i] == '\n')
-            {
-                line++;
-                lineStart = i + 1;
-            }
-        }
-
-        return (line, offset - lineStart + 1);
+        var limit = (int)Math.Min(end, (long)start + Math.Max(0, maxLength));
+        return Math.Max(start, text.Lines.GetLineFromPosition(limit).Start);
     }
 }
