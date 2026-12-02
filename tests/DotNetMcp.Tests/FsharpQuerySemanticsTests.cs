@@ -49,7 +49,7 @@ public class FsharpQuerySemanticsTests
     {
         var root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fsharp-callers-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        const string source = """
+        var source = """
             module Query
 
             let earlier n = n + 1
@@ -60,7 +60,7 @@ public class FsharpQuerySemanticsTests
                 member _.Ping(x: string) = x.Length
                 member this.UseInt() = this.Ping(1)
                 member this.UseText() = this.Ping("x")
-            """;
+            """.ReplaceLineEndings("\n");
         try
         {
             var project = await CreateProjectAsync(root, source);
@@ -149,8 +149,10 @@ public class FsharpQuerySemanticsTests
         }
     }
 
-    [Fact]
-    public async Task record_source_contains_closing_brace_and_excludes_following_declaration()
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task record_source_contains_closing_brace_and_excludes_following_declaration(string newline)
     {
         var root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fsharp-query-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -175,7 +177,7 @@ public class FsharpQuerySemanticsTests
             type Choice =
                 | Red
                 | Blue of int
-            """);
+            """.ReplaceLineEndings(newline));
         try
         {
             await BuildAsync(project);
@@ -192,7 +194,7 @@ public class FsharpQuerySemanticsTests
             var declaration = Assert.Single(source.Declarations);
             Assert.False(source.Truncated);
             Assert.False(declaration.Truncated);
-            Assert.Equal("/// A pair.\ntype Pair = {\n    First: int\n    Second: int\n}", declaration.Text);
+            Assert.Equal("/// A pair.\ntype Pair = {\n    First: int\n    Second: int\n}".ReplaceLineEndings(newline), declaration.Text);
             Assert.DoesNotContain("following", declaration.Text, StringComparison.Ordinal);
 
             var shortResult = await fx.Client.CallToolAsync("symbol_source",

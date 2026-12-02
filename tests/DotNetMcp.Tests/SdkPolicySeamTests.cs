@@ -9,7 +9,7 @@ public class SdkPolicySeamTests
     [Fact]
     public void sdk_candidate_must_be_absolute()
     {
-        using var dotnet = new FakeDotNetRoot().Sdk("10.0.201");
+        using var dotnet = new FakeDotNetRoot(Environment.CurrentDirectory).Sdk("10.0.201");
         var relative = Path.GetRelativePath(Environment.CurrentDirectory, dotnet.Root);
         Assert.False(Path.IsPathFullyQualified(relative));
         Assert.Null(MsBuildBootstrap.TryFindNewestSdkDirectory([relative, "", null], 10));
@@ -360,9 +360,9 @@ public class SdkPolicySeamTests
     /// <summary>A temporary dotnet install root: <c>sdk/&lt;version&gt;</c> folders, optionally with MSBuild.dll.</summary>
     private sealed class FakeDotNetRoot : IDisposable
     {
-        public FakeDotNetRoot()
+        public FakeDotNetRoot(string? parent = null)
         {
-            Root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-sdk-" + Guid.NewGuid().ToString("N"));
+            Root = Path.Combine(parent ?? Path.GetTempPath(), "dotnet-mcp-sdk-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.Combine(Root, "sdk"));
         }
 
