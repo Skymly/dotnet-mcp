@@ -60,7 +60,9 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     private readonly GeneratorRunCache _generatorRunCache = new();
     private readonly FindHitCache _findHitCache = new();
     private readonly XamlUsageIndexCache _xamlUsageCache = new();
+    private static readonly TimeSpan BackgroundWarmIdleInterval = TimeSpan.FromMilliseconds(250);
     private CancellationTokenSource? _warmCts;
+    private long _lastWorkspaceQuery;
     private long _generation;
     private CompilationLru _compilationLru;
     private readonly TrustedRoots _trustedRoots;
@@ -215,6 +217,13 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
     public bool TryGetReadySession(out IWorkspaceSession? session)
     {
+        var ready = TryGetReadyWorkspaceSession(out var snapshot);
+        session = snapshot;
+        return ready;
+    }
+
+    internal bool TryGetReadyWorkspaceSession(out WorkspaceSession? session)
+    {
         lock (_gate)
         {
             if (_phase != "ready" || _loaded is null)
@@ -223,6 +232,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 return false;
             }
 
+            Volatile.Write(ref _lastWorkspaceQuery, Stopwatch.GetTimestamp());
             session = new WorkspaceSession(
                 _loaded,
                 _epoch,
@@ -363,7 +373,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         return path => _trustedRoots.Contains(path) || toolchainRoots.Contains(path);
     }
 
-    private void CaptureFSharpOutsideGate()
+    private void CaptureFSharpOutsideGate(bool initialLoad = false)
     {
         LoadedSolution? loaded;
         long epoch;
@@ -375,7 +385,8 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
         var snap = loaded is null
             ? null
-            : WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch, _trustedRoots);
+            : WorkspaceSession.CaptureFSharpSnapshot(
+                loaded.Solution, epoch, _trustedRoots, initialLoad ? loaded.InitialFSharpDefines : null);
 
         _options.BeforeFSharpSnapshotCommitForTests?.Invoke();
 
@@ -719,6 +730,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                                 "Workspace epoch changed before apply could commit; disk was rolled back.",
                                 "Call the matching preview tool again on the current snapshot.");
                     }
+
                 }
             }
 
@@ -769,7 +781,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         if (loaded.TryGetDocumentId(path, out var documentId))
         {
             // The path index covers regular and AdditionalDocuments alike
-            // (registered XAML lives in the latter) — mirror TryGetTrackedText.
+            // (registered XAML lives in the latter).
             var document = (TextDocument?)loaded.Solution.GetDocument(documentId)
                 ?? loaded.Solution.GetAdditionalDocument(documentId);
             if (document is not null)
@@ -936,10 +948,11 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         // read below stays trusted-roots-only, so toolchain documents are never
         // Repaired — the remedy is workspace_open, which re-runs MSBuild.
         var toolchainRoots = ToolchainRoots.Discover();
+        // Drift indexes canonical paths and re-resolves each document's current target
+        // immediately before reading it. The allowance only needs a prefix check.
         var detected = loaded.DetectDrift(
             extras,
-            path => _trustedRoots.Contains(path) || toolchainRoots.Contains(path),
-            ct);
+            path => _trustedRoots.ContainsNormalized(path) || toolchainRoots.ContainsNormalized(path), ct);
 
         var repairTexts = new Dictionary<string, string>(PathPolicy.Comparer);
         foreach (var drift in detected)
@@ -1315,7 +1328,12 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
             var loaded = await _loader.OpenAsync(path, progress, ct).ConfigureAwait(false);
 
-            await MsBuildSolutionLoader.EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+            // The built-in loader has already checked the graph before reading analyzer metadata.
+            // Check it here when the loader did not validate it against the host's roots.
+            if (_loader is not MsBuildSolutionLoader msBuildLoader || !msBuildLoader.ValidatesGraphFor(_trustedRoots))
+            {
+                await MsBuildSolutionLoader.EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+            }
 
             // Issue #549: MSBuildWorkspace hands out lazy AnalyzerFileReference instances
             // whose loader memory-maps (and locks) the analyzer DLL the first time
@@ -1381,7 +1399,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 }
             }
 
-            CaptureFSharpOutsideGate();
+            CaptureFSharpOutsideGate(initialLoad: true);
             StartWatcherForLoaded(loaded);
             lock (_gate)
             {
@@ -1635,6 +1653,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
             cts = new CancellationTokenSource();
             _warmCts = cts;
+            Volatile.Write(ref _lastWorkspaceQuery, Stopwatch.GetTimestamp());
             lru = _compilationLru;
             epoch = _epoch;
             fsharpSnapshot = _fsharpSnapshot;
@@ -1683,7 +1702,10 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 xamlUsageSource: _xamlUsageSource);
             foreach (var project in SelectWarmProjects(loaded.Solution, openedPath, lru.Capacity ?? 50))
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                // Give the queries that follow workspace readiness priority over
+                // background compilation, including the first project.
+                await WaitForWarmIdleAsync(cancellationToken).ConfigureAwait(false);
+
                 try
                 {
                     await session.GetCompilationAsync(project.Id, cancellationToken).ConfigureAwait(false);
@@ -1699,6 +1721,22 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         catch
         {
             // Warm is best-effort; never flip phase to failed.
+        }
+    }
+
+    private async Task WaitForWarmIdleAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var elapsed = Stopwatch.GetElapsedTime(Volatile.Read(ref _lastWorkspaceQuery));
+            var remaining = BackgroundWarmIdleInterval - elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            await Task.Delay(remaining, cancellationToken).ConfigureAwait(false);
         }
     }
 

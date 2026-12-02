@@ -278,6 +278,10 @@ public class RoslynResolveScaleTests
         Assert.Null(success);
         var timeout = Assert.IsType<SoftBudgetExceededError>(error);
         Assert.Contains(alpha.Id.Id.ToString("D"), timeout.Message, StringComparison.Ordinal);
+        var partial = Assert.IsType<PartialSymbolResolve>(timeout.PartialResolve);
+        var candidate = Assert.Single(partial.Candidates);
+        Assert.Equal(scoped.Success.Handle, candidate.Handle);
+        Assert.Equal(beta.Id.Id.ToString("D"), Assert.Single(partial.IncompleteProjectIds));
         Assert.Contains("LibB", timeout.Message, StringComparison.Ordinal);
         Assert.Contains("not scanned", timeout.Message, StringComparison.OrdinalIgnoreCase);
 

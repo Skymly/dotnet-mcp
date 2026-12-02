@@ -68,11 +68,14 @@ public class RoslynResolveTestLikeTests
             new SoftBudgetOptions { SingleProjectCompile = TimeSpan.Zero });
 
         var (_, error) = await adapter.ResolveByNameAsync(session, "DoesNotExist");
-        Assert.IsType<SoftBudgetExceededError>(error);
+        var partial = Assert.IsType<SoftBudgetExceededError>(error).PartialResolve;
+        Assert.NotNull(partial);
+        Assert.Empty(partial.Candidates);
+        Assert.Equal(2, partial.IncompleteProjectIds.Count);
     }
 
     [Fact]
-    public async Task resolve_soft_budget_with_warm_hit_is_not_unique_success()
+    public async Task zero_budget_reports_unsearched_projects_even_if_a_compilation_is_warm()
     {
         using var workspace = CreateTwoMainWorkspace();
         var loaded = new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
@@ -88,7 +91,11 @@ public class RoslynResolveTestLikeTests
         var (success, error) = await adapter.ResolveByNameAsync(session, "Marker");
 
         Assert.Null(success);
-        Assert.IsType<SoftBudgetExceededError>(error);
+        var partial = Assert.IsType<SoftBudgetExceededError>(error).PartialResolve;
+        Assert.NotNull(partial);
+        Assert.Empty(partial.Candidates);
+        Assert.Equal(workspace.CurrentSolution.ProjectIds.Select(p => p.Id.ToString("D")).Order(),
+            partial.IncompleteProjectIds.Order());
         Assert.Contains("projectId", error!.SuggestedAction, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("SymbolNotFound", error.Code, StringComparison.Ordinal);
     }

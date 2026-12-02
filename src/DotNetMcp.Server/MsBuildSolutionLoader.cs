@@ -224,10 +224,13 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         {
             loaded = await OpenSlnfAsync(fullPath, warnings, progress, cancellationToken).ConfigureAwait(false);
         }
-        else if (ext.Equals(".sln", StringComparison.OrdinalIgnoreCase) ||
-            ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase))
+        else if (ext.Equals(".sln", StringComparison.OrdinalIgnoreCase))
         {
             loaded = await OpenSolutionAsync(fullPath, warnings, progress, cancellationToken).ConfigureAwait(false);
+        }
+        else if (ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase))
+        {
+            loaded = await OpenSlnxAsync(fullPath, warnings, progress, cancellationToken).ConfigureAwait(false);
         }
         else if (ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
             ext.Equals(".vbproj", StringComparison.OrdinalIgnoreCase) ||
@@ -261,6 +264,8 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         return loaded;
     }
 
+    internal bool ValidatesGraphFor(TrustedRoots trustedRoots) => ReferenceEquals(_trustedRoots, trustedRoots);
+
     internal static async Task EnsureGraphOrDisposeAsync(LoadedSolution loaded, TrustedRoots trustedRoots)
     {
         try
@@ -279,13 +284,18 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         // Keep Visual Basic language services in the default host catalog.
         _ = typeof(Microsoft.CodeAnalysis.VisualBasic.VisualBasicCompilation);
         var workspace = MSBuildWorkspace.Create();
+        CollectWorkspaceWarnings(workspace, warnings);
+        return workspace;
+    }
+
+    private static void CollectWorkspaceWarnings(Workspace workspace, List<string> warnings)
+    {
 #pragma warning disable CS0618
         workspace.WorkspaceFailed += (_, e) =>
         {
             warnings.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
         };
 #pragma warning restore CS0618
-        return workspace;
     }
 
     private static async Task<LoadedSolution> OpenSolutionAsync(
@@ -297,21 +307,10 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         var workspace = CreateWorkspace(warnings);
         progress?.Report(new LoadProgress(0, 1));
 
-        var sw = Stopwatch.StartNew();
         try
         {
             _ = await workspace.OpenSolutionAsync(solutionPath, cancellationToken: ct)
                 .ConfigureAwait(false);
-            sw.Stop();
-
-            // The slnx reader inside MSBuildWorkspace silently drops projects declared in
-            // nested solution folders (issue #545). Reconcile the declared set ourselves:
-            // retry whatever did not load, and name whatever still refuses to.
-            if (solutionPath.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase))
-            {
-                await ReconcileDeclaredSlnxProjectsAsync(
-                    workspace, solutionPath, warnings, progress, ct).ConfigureAwait(false);
-            }
 
             var solution = workspace.CurrentSolution;
             var count = Math.Max(1, solution.ProjectIds.Count);
@@ -326,47 +325,132 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         }
     }
 
+    private async Task<LoadedSolution> OpenSlnxAsync(
+        string solutionPath,
+        List<string> warnings,
+        IProgress<LoadProgress>? progress,
+        CancellationToken ct)
+    {
+        _ = typeof(Microsoft.CodeAnalysis.VisualBasic.VisualBasicCompilation);
+        var workspace = new SlnxWorkspace();
+        CollectWorkspaceWarnings(workspace, warnings);
+        progress?.Report(new LoadProgress(0, 1));
+
+        using var prefetchCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<IReadOnlyDictionary<string, FSharpDefineEvaluation>>? fsharpDefines = null;
+        try
+        {
+            IReadOnlyList<string>? declaredPaths = null;
+            string? declarationWarning = null;
+            try
+            {
+                declaredPaths = SlnxProjectEnumerator.EnumerateProjectPaths(solutionPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+            {
+                declarationWarning = $"Could not enumerate declared projects in solution: {ex.Message}";
+            }
+
+            var fsharpPaths = declaredPaths?
+                .Where(path => path.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) &&
+                    _trustedRoots.Contains(path) && File.Exists(path))
+                .ToArray();
+            if (fsharpPaths is { Length: > 0 })
+            {
+                var prefetchToken = prefetchCancellation.Token;
+                fsharpDefines = Task.Run(() => EvaluateFSharpDefines(fsharpPaths, prefetchToken), prefetchToken);
+            }
+
+            await workspace.OpenSolutionFileAsync(solutionPath, ct).ConfigureAwait(false);
+            // The native reader ignores XML folders nested under another folder (#545).
+            if (declaredPaths is not null)
+            {
+                await ReconcileDeclaredSlnxProjectsAsync(workspace, declaredPaths, warnings, progress, ct)
+                    .ConfigureAwait(false);
+            }
+            else if (declarationWarning is not null)
+            {
+                warnings.Add(declarationWarning);
+            }
+
+            var evaluatedDefines = fsharpDefines is null ? null : await fsharpDefines.ConfigureAwait(false);
+            var count = Math.Max(1, workspace.CurrentSolution.ProjectIds.Count);
+            var loaded = CreateLoadedSolution(workspace, warnings);
+            loaded.InitialFSharpDefines = evaluatedDefines;
+            progress?.Report(new LoadProgress(count, count));
+            return loaded;
+        }
+        catch
+        {
+            prefetchCancellation.Cancel();
+            if (fsharpDefines is not null)
+            {
+                try { await fsharpDefines.ConfigureAwait(false); }
+                catch { /* Preserve the original load failure. */ }
+            }
+
+            workspace.Dispose();
+            throw;
+        }
+    }
+
+    private static IReadOnlyDictionary<string, FSharpDefineEvaluation> EvaluateFSharpDefines(
+        IReadOnlyList<string> projectPaths,
+        CancellationToken ct)
+    {
+        var defines = new Dictionary<string, FSharpDefineEvaluation>(PathPolicy.Comparer);
+        foreach (var path in projectPaths)
+        {
+            ct.ThrowIfCancellationRequested();
+            var file = new FileInfo(path);
+            if (!file.Exists)
+            {
+                continue;
+            }
+
+            var lastWrite = file.LastWriteTimeUtc;
+            var length = file.Length;
+            var evaluation = new FSharpDefineEvaluation(FSharpProjectFile.ReadDefines(path, ct), lastWrite, length);
+            file.Refresh();
+            if (evaluation.Matches(file))
+            {
+                defines.Add(path, evaluation);
+            }
+        }
+
+        return defines;
+    }
+
     /// <summary>
     /// Compares the project paths declared by a .slnx against what MSBuildWorkspace loaded,
     /// opening each missing one on the same workspace. Declared paths that still are not
     /// loaded after the retry get a named warning — the drop is never silent.
     /// </summary>
     private static async Task ReconcileDeclaredSlnxProjectsAsync(
-        MSBuildWorkspace workspace,
-        string solutionPath,
+        SlnxWorkspace workspace,
+        IReadOnlyList<string> declaredPaths,
         List<string> warnings,
         IProgress<LoadProgress>? progress,
         CancellationToken ct)
     {
-        IReadOnlyList<string> declaredPaths;
-        try
-        {
-            declaredPaths = SlnxProjectEnumerator.EnumerateProjectPaths(solutionPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
-        {
-            warnings.Add($"Could not enumerate declared projects in solution: {ex.Message}");
-            return;
-        }
-
-        var missing = declaredPaths
-            .Where(path => !IsProjectAlreadyLoaded(workspace.CurrentSolution, path))
-            .ToArray();
+        var loadedPaths = new LoadedProjectPaths();
+        loadedPaths.AddFrom(workspace.CurrentSolution);
+        var missing = declaredPaths.Where(path => !loadedPaths.ContainsCanonical(path)).ToArray();
         if (missing.Length == 0)
         {
             return;
         }
 
         // Honest progress: loaded (by distinct file) + one unit per retry, matching OpenSlnfAsync.
-        var loadedCount = workspace.CurrentSolution.Projects
-            .Select(static p => p.FilePath)
-            .Where(static p => !string.IsNullOrWhiteSpace(p))
-            .Select(static p => SlnxProjectEnumerator.Canonicalize(p!))
-            .Distinct(PathPolicy.Comparer)
-            .Count();
+        var loadedCount = loadedPaths.Count;
         var total = loadedCount + missing.Length;
         var completed = loadedCount;
         progress?.Report(new LoadProgress(completed, total));
+
+        if (await workspace.TryOpenBatchAsync(missing, warnings, ct).ConfigureAwait(false))
+        {
+            loadedPaths.AddFrom(workspace.CurrentSolution);
+        }
 
         var warned = new HashSet<string>(PathPolicy.Comparer);
         foreach (var projectPath in missing)
@@ -374,7 +458,17 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
             ct.ThrowIfCancellationRequested();
             try
             {
-                await OpenProjectIfMissingAsync(workspace, projectPath, ct).ConfigureAwait(false);
+                if (!loadedPaths.ContainsCanonical(projectPath))
+                {
+                    try
+                    {
+                        await workspace.OpenProjectFileAsync(projectPath, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        loadedPaths.AddFrom(workspace.CurrentSolution);
+                    }
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -392,48 +486,62 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         foreach (var projectPath in missing)
         {
             if (!warned.Contains(projectPath)
-                && !IsProjectAlreadyLoaded(workspace.CurrentSolution, projectPath))
+                && !loadedPaths.ContainsCanonical(projectPath))
             {
                 warnings.Add($"Project declared in solution but not loaded: {projectPath}");
             }
         }
     }
 
-    /// <summary>
-    /// True when the solution already holds a project with this file path (any TFM — a
-    /// multi-targeting csproj loads as one project per TFM, all sharing the same FilePath).
-    /// </summary>
-    internal static bool IsProjectAlreadyLoaded(Solution solution, string projectPath)
+    // Each open adds projects to a private workspace. Keep track of newly observed files,
+    // including transitive projects, without resolving the same path once per TFM or retry.
+    internal sealed class LoadedProjectPaths
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
-        var canonical = SlnxProjectEnumerator.Canonicalize(projectPath);
-        return solution.Projects.Any(p =>
-            !string.IsNullOrWhiteSpace(p.FilePath)
-            && string.Equals(
-                SlnxProjectEnumerator.Canonicalize(p.FilePath!),
-                canonical,
-                PathPolicy.Comparison));
+        private readonly HashSet<string> _observedPaths = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _canonicalPaths = new(PathPolicy.Comparer);
+
+        public int Count => _canonicalPaths.Count;
+
+        public bool ContainsCanonical(string projectPath) => _canonicalPaths.Contains(projectPath);
+
+        public void AddFrom(Solution solution)
+        {
+            foreach (var project in solution.Projects)
+            {
+                if (project.FilePath is { } path && !string.IsNullOrWhiteSpace(path) && _observedPaths.Add(path))
+                {
+                    _canonicalPaths.Add(SlnxProjectEnumerator.Canonicalize(path));
+                }
+            }
+        }
     }
 
     /// <summary>
     /// Opens a project on an existing workspace unless a project with that FilePath is
-    /// already loaded; returns true when a load actually ran. Shared by the .slnx
-    /// reconciliation pass and the .slnf path: MSBuildWorkspace throws when asked to open
+    /// already loaded; returns true when a load actually ran. MSBuildWorkspace throws when asked to open
     /// a project path it already has, so the check must happen here.
     /// </summary>
-    internal static async Task<bool> OpenProjectIfMissingAsync(
+    private static async Task<bool> OpenProjectIfMissingAsync(
         MSBuildWorkspace workspace,
+        LoadedProjectPaths loadedPaths,
         string projectPath,
+        string canonicalPath,
         CancellationToken ct)
     {
-        if (IsProjectAlreadyLoaded(workspace.CurrentSolution, projectPath))
+        if (loadedPaths.ContainsCanonical(canonicalPath))
         {
             return false;
         }
 
-        _ = await workspace.OpenProjectAsync(projectPath, cancellationToken: ct)
-            .ConfigureAwait(false);
-        return true;
+        try
+        {
+            _ = await workspace.OpenProjectAsync(projectPath, cancellationToken: ct).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            loadedPaths.AddFrom(workspace.CurrentSolution);
+        }
     }
 
     private static async Task<LoadedSolution> OpenProjectAsync(
@@ -477,13 +585,16 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         try
         {
             var completed = 0;
+            var loadedPaths = new LoadedProjectPaths();
             foreach (var projectPath in projectPaths)
             {
                 ct.ThrowIfCancellationRequested();
                 // An entry already in the workspace — a duplicate filter line, or a project an
                 // earlier entry pulled in transitively — would make MSBuildWorkspace throw and
                 // abort the whole open. Skip it, but name it: the skip is never silent.
-                if (!await OpenProjectIfMissingAsync(workspace, projectPath, ct).ConfigureAwait(false))
+                var canonicalPath = SlnxProjectEnumerator.Canonicalize(projectPath);
+                if (!await OpenProjectIfMissingAsync(workspace, loadedPaths, projectPath, canonicalPath, ct)
+                    .ConfigureAwait(false))
                 {
                     warnings.Add($"Solution filter entry already loaded transitively: {projectPath}");
                 }

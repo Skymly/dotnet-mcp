@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace DotNetMcp.Server;
 
@@ -9,9 +10,19 @@ public static class JsonOptions
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = JsonTypeInfoResolver.Combine(
+            WorkspaceJsonContext.Default, new DefaultJsonTypeInfoResolver())
     };
 }
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(WorkspaceOpenResultDto))]
+[JsonSerializable(typeof(WorkspaceStatusDto))]
+internal sealed partial class WorkspaceJsonContext : JsonSerializerContext;
 
 public static class PolicyErrorCodes
 {
@@ -114,6 +125,8 @@ public sealed record PolicyErrorDto
     public required string Message { get; init; }
     public required string SuggestedAction { get; init; }
     public IReadOnlyList<string>? AffectedPaths { get; init; }
+    public IReadOnlyList<SymbolResolveResultDto>? Candidates { get; init; }
+    public IReadOnlyList<string>? IncompleteProjectIds { get; init; }
 }
 
 /// <summary>
@@ -566,6 +579,7 @@ public sealed record SymbolPreviewRenameResultDto
     public required string NewName { get; init; }
     public required IReadOnlyList<RenameDocumentSliceDto> Documents { get; init; }
     public required IReadOnlyList<string> InvalidatedHandles { get; init; }
+    public IReadOnlyList<string> AffectedProjectIds { get; init; } = [];
     public IReadOnlyList<UnverifiedXamlMentionDto>? UnverifiedXamlMentions { get; init; }
     public IReadOnlyList<UnverifiedMentionDto>? UnverifiedMentions { get; init; }
 }
@@ -577,6 +591,7 @@ public sealed record SymbolApplyRenameResultDto
     public required long Epoch { get; init; }
     public required IReadOnlyList<string> WrittenPaths { get; init; }
     public required IReadOnlyList<string> InvalidatedHandles { get; init; }
+    public IReadOnlyList<string> AffectedProjectIds { get; init; } = [];
 }
 
 public sealed record DiagnosticFixItemDto

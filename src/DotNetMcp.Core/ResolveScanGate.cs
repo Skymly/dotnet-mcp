@@ -263,7 +263,7 @@ internal readonly record struct ResolveScanOutcome(
     bool TimedOut,
     int Scanned,
     int RuledOut,
-    IReadOnlyList<string> UnscannedNames)
+    IReadOnlyList<Project> UnscannedProjects)
 {
     /// <summary>A fully scanned (or projectId-scoped) pass: no coverage to report.</summary>
     public static readonly ResolveScanOutcome Complete = new(false, 0, 0, []);
@@ -285,10 +285,10 @@ internal readonly record struct ResolveScanOutcome(
             parts.Add($"{RuledOut} ruled out by source and metadata name checks");
         }
 
-        if (UnscannedNames.Count > 0)
+        if (UnscannedProjects.Count > 0)
         {
-            var listed = string.Join(", ", UnscannedNames.Take(5).Select(n => $"'{n}'"));
-            listed += UnscannedNames.Count > 5 ? $", and {UnscannedNames.Count - 5} more" : string.Empty;
+            var listed = string.Join(", ", UnscannedProjects.Take(5).Select(p => $"'{p.Name}'"));
+            listed += UnscannedProjects.Count > 5 ? $", and {UnscannedProjects.Count - 5} more" : string.Empty;
             parts.Add($"not scanned: {listed}");
         }
 

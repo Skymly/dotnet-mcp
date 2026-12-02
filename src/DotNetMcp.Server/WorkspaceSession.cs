@@ -16,6 +16,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     private readonly XamlUsageIndexCache _xamlUsages;
     private readonly IReadOnlyDictionary<ProjectId, IReadOnlyList<string>> _unresolvedAnalyzerPaths;
     private readonly IReadOnlyDictionary<ProjectId, EvaluatedReferenceInputs> _evaluatedReferences;
+    private readonly LoadedSolution _loaded;
     private bool _disposed;
 
     public WorkspaceSession(
@@ -33,6 +34,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         // Prefer the host-frozen F# snapshot (captured when Epoch advances). Tests that need F#
         // sources must pass a snapshot captured with trusted roots — never walk disk without roots.
         Solution = solution ?? loaded.Solution;
+        _loaded = loaded;
         _unresolvedAnalyzerPaths = loaded.UnresolvedAnalyzerPaths;
         _evaluatedReferences = loaded.EvaluatedReferenceInputs;
         Epoch = epoch;
@@ -49,6 +51,23 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
     public Solution Solution { get; }
 
     public FSharpWorkspaceSnapshot FSharpSnapshot { get; }
+
+    internal IReadOnlyList<string> GetAffectedProjectIds(IEnumerable<string> changedPaths)
+    {
+        var paths = changedPaths.ToHashSet(PathPolicy.Comparer);
+        var projectIds = paths.SelectMany(_loaded.GetDocumentIds)
+            .Select(static id => id.ProjectId.Id.ToString("D"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var project in FSharpSnapshot.Projects)
+        {
+            if (project.Documents.Any(document => paths.Contains(document.Path)))
+            {
+                projectIds.Add(project.ProjectId);
+            }
+        }
+
+        return projectIds.Order(StringComparer.Ordinal).ToArray();
+    }
 
     /// <summary>Test/observability hook for the compilation LRU (host-shared when injected).</summary>
     public CompilationLru CompilationCache => _compilationLru;
@@ -146,6 +165,13 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         Solution solution,
         long epoch,
         TrustedRoots? trustedRoots,
+        CancellationToken cancellationToken = default) => CaptureFSharpSnapshot(solution, epoch, trustedRoots, null, cancellationToken);
+
+    internal static FSharpWorkspaceSnapshot CaptureFSharpSnapshot(
+        Solution solution,
+        long epoch,
+        TrustedRoots? trustedRoots,
+        IReadOnlyDictionary<string, FSharpDefineEvaluation>? initialDefines,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -229,9 +255,7 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
             }
 
             var documents = ReadFSharpDocuments(project, trustedRoots, cancellationToken);
-            var defines = string.IsNullOrWhiteSpace(project.FilePath)
-                ? Array.Empty<string>()
-                : FSharpProjectFile.ReadDefines(project.FilePath);
+            var defines = ReadFSharpDefines(project.FilePath, initialDefines);
             cancellationToken.ThrowIfCancellationRequested();
             var references = ReadCompilerReferences(project, cancellationToken);
             var dependents = dependencyGraph
@@ -279,6 +303,25 @@ public sealed class WorkspaceSession : IWorkspaceSession, IWorkspaceSessionCache
         {
             return null;
         }
+    }
+
+    private static IReadOnlyList<string> ReadFSharpDefines(
+        string? projectPath,
+        IReadOnlyDictionary<string, FSharpDefineEvaluation>? initialDefines)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            return [];
+        }
+
+        if (initialDefines is not null &&
+            initialDefines.TryGetValue(Path.GetFullPath(projectPath), out var evaluated) &&
+            evaluated.Matches(new FileInfo(projectPath)))
+        {
+            return evaluated.Defines;
+        }
+
+        return FSharpProjectFile.ReadDefines(projectPath);
     }
 
     private readonly record struct CompilerReferenceSet(IReadOnlyList<string> Paths, IReadOnlyList<string> MissingOutputs);

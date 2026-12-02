@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
@@ -13,6 +15,10 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
     public const string FSharpLanguage = "fsharp";
     public const int DefaultMemberPageLimit = 50;
     public const int MaxMemberPageLimit = 100;
+    private const int MaxCachedSymbols = 256;
+    private static readonly ConditionalWeakTable<Compilation, CompilationSymbols> ResolvedSymbols = new();
+    private static readonly ConditionalWeakTable<Project, ConditionalWeakTable<ISymbol, SymbolResolveSuccess>>
+        SymbolProjections = new();
     public static readonly TimeSpan DependencyClosureSoftBudget =
         SoftBudgetOptions.Default.FindRefsScoped;
     public static readonly TimeSpan EntireSolutionSoftBudget =
@@ -80,20 +86,23 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 .Where(p => IsSupportedRoslynLanguage(p.Language))
                 .Where(p => string.IsNullOrWhiteSpace(projectId) ||
                     string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
-                .Take(5).ToArray();
+                .ToArray();
             var candidates = matches.Select(m => m.Project.Id.Id.ToString("D")).Distinct().Take(5).ToArray();
             var warm = session is IWorkspaceSessionCaches cache
-                ? projects.Where(p => cache.CompilationCache.TryGet(p.Id, out _))
+                ? projects.Take(5).Where(p => cache.CompilationCache.TryGet(p.Id, out _))
                     .Select(p => p.Id.Id.ToString("D")).ToArray()
                 : [];
             var candidateText = candidates.Length == 0 ? "" : $" Candidates observed in projectId(s): {string.Join(", ", candidates)}.";
             var hintText = warm.Length == 0 ? "" : $" Unverified warm scope projectId(s): {string.Join(", ", warm)}.";
-            var coverage = projects.Length == 0 ? "" : $" Not scanned or coverage unverified in sampled scope: {DescribeUnscanned(projects.Select(p => p.Name).ToArray())}.";
+            var coverage = projects.Length == 0 ? "" : $" Not scanned or coverage unverified in sampled scope: {DescribeUnscanned(projects.Take(5).Select(p => p.Name).ToArray())}.";
             var suggestion = warm.Length == 0
                 ? "Pass projectId from workspace_list_projects, or retry symbol_resolve."
                 : $"Unverified scope hint: retry symbol_resolve with projectId '{warm[0]}'.";
             return (null, new SoftBudgetExceededError(
-                $"Timed out while resolving '{name}'.{candidateText}{hintText}{coverage}", suggestion));
+                $"Timed out while resolving '{name}'.{candidateText}{hintText}{coverage}", suggestion)
+            {
+                PartialResolve = PartialMatches(matches, projects),
+            });
         }
     }
 
@@ -143,7 +152,10 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             var ids = matches.Select(m => m.Project.Id.Id.ToString("D")).Distinct().Take(5).ToArray();
             return (null, new SoftBudgetExceededError(
                 $"Timed out while resolving '{name}' after finding a candidate in projectId(s): {string.Join(", ", ids)}{outcome.DescribeCoverage()}.",
-                $"Call symbol_resolve with projectId '{ids[0]}' to use the found candidate, or pick another listed projectId." + memberHint));
+                $"Call symbol_resolve with projectId '{ids[0]}' to use the found candidate, or pick another listed projectId." + memberHint)
+            {
+                PartialResolve = PartialMatches(matches, outcome.UnscannedProjects),
+            });
         }
 
         if (matches.Count == 0)
@@ -152,7 +164,10 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             {
                 return (null, new SoftBudgetExceededError(
                     $"Timed out while resolving '{name}' before any match was found{outcome.DescribeCoverage()}.",
-                    "Pass projectId from workspace_list_projects, or retry symbol_resolve." + memberHint));
+                    "Pass projectId from workspace_list_projects, or retry symbol_resolve." + memberHint)
+                {
+                    PartialResolve = PartialMatches(matches, outcome.UnscannedProjects),
+                });
             }
 
             return (null, new SymbolNotFoundError(
@@ -399,19 +414,15 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         }
 
         var pageLimit = ClampLimit(limit);
-        var items = type.GetMembers()
+        var ordered = type.GetMembers()
             .Where(m => m.Kind is not SymbolKind.NamedType and not SymbolKind.Namespace)
             .Where(m => !m.IsImplicitlyDeclared)
-            .OrderBy(SymbolKey, StringComparer.Ordinal)
-            .Select(m =>
-            {
-                var success = ToSuccess(project!, m);
-                return new MemberListItem(success.Handle, success.Summary);
-            })
-            .ToList();
+            .Select(static m => (Symbol: m, Signature: SymbolKey(m)))
+            .OrderBy(static m => m.Signature, StringComparer.Ordinal)
+            .ToArray();
 
-        return SoftBudgetPage.Page(
-            items,
+        var (page, pageError) = SoftBudgetPage.Page(
+            ordered,
             epoch,
             budgetHit: false,
             cursor,
@@ -421,6 +432,19 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             "Type has no listable members.",
             "Member page complete.",
             "the member list");
+        if (page is null)
+        {
+            return (null, pageError);
+        }
+
+        var items = new MemberListItem[page.Items.Count];
+        for (var i = 0; i < items.Length; i++)
+        {
+            var success = ToSuccess(project!, page.Items[i].Symbol);
+            items[i] = new MemberListItem(success.Handle, success.Summary);
+        }
+
+        return (new PagedResult<MemberListItem>(items, page.Truncated, page.NextCursor, page.Message), null);
     }
 
     private async Task<(SymbolLocation? Location, SymbolQueryError? Error)> ToSymbolLocationAsync(
@@ -550,8 +574,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 "Call symbol_resolve for a C# or VB symbol to obtain a csharp or vb handle."));
         }
 
-        var project = session.Solution.Projects.FirstOrDefault(p =>
-            string.Equals(p.Id.Id.ToString("D"), parsed.ProjectId, StringComparison.OrdinalIgnoreCase));
+        var project = LanguageAdapters.FindProjectById(session.Solution, parsed.ProjectId);
         if (project is null)
         {
             return (null, null, new SymbolNotFoundError(
@@ -631,6 +654,12 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
     private static SymbolResolveSuccess ToSuccess(Project project, ISymbol symbol, ISymbol? handleSymbol = null)
     {
+        var projections = SymbolProjections.GetOrCreateValue(project);
+        if (handleSymbol is null && projections.TryGetValue(symbol, out var cached))
+        {
+            return cached;
+        }
+
         var projectId = project.Id.Id.ToString("D");
         var language = LanguageToken(project.Language);
         var signature = HandleSignature(handleSymbol ?? symbol);
@@ -647,7 +676,9 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             Language: language,
             InteropKind: DetectInteropKind(symbol));
 
-        return new SymbolResolveSuccess(handle.Format(), summary);
+        var projected = new SymbolResolveSuccess(handle.Format(), summary);
+        if (handleSymbol is null) projections.TryAdd(symbol, projected);
+        return projected;
     }
 
     internal static string DetectInteropKind(ISymbol symbol)
@@ -748,7 +779,12 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         var segment = query.Split('.', 2)[0];
         var named = remainingMain.Where(p => ProjectNameLooksLike(p, segment)).ToList();
         var rest = remainingMain.Except(named).ToList();
-        var ordered = named.Concat(rest).Concat(remainingTestLike).ToList();
+        var fileStems = query.Split('(', 2)[0].Split('.').TakeLast(2)
+            .Select(static part => part.Split(['`', '<'], 2)[0])
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ordered = named.Concat(rest).Concat(remainingTestLike)
+            .OrderByDescending(p => p.Documents.Any(d => fileStems.Contains(Path.GetFileNameWithoutExtension(d.Name))))
+            .ToArray();
 
         var scannedIds = new HashSet<ProjectId>();
         var ruledOutIds = new HashSet<ProjectId>();
@@ -811,10 +847,14 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
 
         var unscanned = ordered
             .Where(p => !scannedIds.Contains(p.Id) && !ruledOutIds.Contains(p.Id))
-            .Select(p => p.Name)
-            .ToList();
+            .ToArray();
         return new ResolveScanOutcome(timedOut, scannedIds.Count, ruledOutIds.Count, unscanned);
     }
+
+    private static PartialSymbolResolve PartialMatches(
+        List<(Project Project, ISymbol Symbol)> matches, IReadOnlyList<Project> unscanned) =>
+        new(matches.Select(m => ToSuccess(m.Project, m.Symbol)).DistinctBy(m => m.Handle).ToArray(),
+            unscanned.Select(p => p.Id.Id.ToString("D")).ToArray());
 
     private static string DescribeUnscanned(IReadOnlyList<string> names)
     {
@@ -842,10 +882,7 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 continue;
             }
 
-            foreach (var symbol in FindSymbols(warm, query, cancellationToken))
-            {
-                matches.Add((project, symbol));
-            }
+            AddCompilationMatches(warm, project, query, matches, cancellationToken);
         }
     }
 
@@ -866,9 +903,33 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
             return;
         }
 
+        AddCompilationMatches(compilation, project, query, matches, cancellationToken);
+    }
+
+    private static void AddCompilationMatches(
+        Compilation compilation,
+        Project project,
+        string query,
+        List<(Project Project, ISymbol Symbol)> matches,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var names = ResolvedSymbols.GetValue(compilation, static _ => new CompilationSymbols()).Names;
+        if (names.TryGetValue(query, out var cached))
+        {
+            matches.Add((project, cached));
+            return;
+        }
+
+        var previousCount = matches.Count;
         foreach (var symbol in FindSymbols(compilation, query, cancellationToken))
         {
             matches.Add((project, symbol));
+        }
+
+        if (matches.Count == previousCount + 1)
+        {
+            RememberSymbol(names, query, matches[previousCount].Symbol);
         }
     }
 
@@ -877,9 +938,8 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         (project.DefaultNamespace?.Contains(segment, StringComparison.OrdinalIgnoreCase) ?? false);
 
     /// <summary>
-    /// Test/bench/dummy projects are searched after other projects when <c>projectId</c> is omitted.
-    /// Match whole name segments (<c>Foo.Tests</c>, <c>Foo.Test</c>, <c>Foo.Benches</c>), not substrings
-    /// like <c>Contest</c> / <c>Latest</c> / <c>Attest</c>. Warm and cold compilation paths share this rule.
+    /// Identifies test and bench projects for unscoped resolve's tie-breaking order.
+    /// Match whole name segments such as <c>Foo.Tests</c> and <c>Foo.Benches</c>.
     /// </summary>
     internal static bool IsTestLikeProject(string name)
     {
@@ -910,34 +970,28 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         CancellationToken cancellationToken = default)
     {
         error = null;
-        var supported = new List<Project>();
-        foreach (var project in solution.Projects)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (IsSupportedRoslynLanguage(project.Language)) supported.Add(project);
-        }
-
+        cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(projectId))
         {
+            var supported = new List<Project>();
+            foreach (var candidate in solution.Projects)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (IsSupportedRoslynLanguage(candidate.Language)) supported.Add(candidate);
+            }
             return supported;
         }
 
-        var match = new List<Project>();
-        foreach (var project in supported)
+        var project = LanguageAdapters.FindProjectById(solution, projectId);
+        if (project is not null && IsSupportedRoslynLanguage(project.Language))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (string.Equals(project.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
-                match.Add(project);
+            return [project];
         }
 
-        if (match.Count == 0)
-        {
-            error = new SymbolNotFoundError(
-                $"No project with projectId '{projectId}' is in the ready workspace.",
-                "Call workspace_list_projects for valid projectId values, then retry symbol_resolve.");
-        }
-
-        return match;
+        error = new SymbolNotFoundError(
+            $"No project with projectId '{projectId}' is in the ready workspace.",
+            "Call workspace_list_projects for valid projectId values, then retry symbol_resolve.");
+        return [];
     }
 
     private static IEnumerable<ISymbol> FindSymbols(Compilation compilation, string query, CancellationToken cancellationToken)
@@ -966,7 +1020,8 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
                 continue;
             }
 
-            foreach (var member in type.GetMembers())
+            // For a bare name the only member match is an exact Name comparison.
+            foreach (var member in queryHasDot ? type.GetMembers() : type.GetMembers(query))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (member.Kind is SymbolKind.NamedType or SymbolKind.Namespace)
@@ -1025,6 +1080,41 @@ public sealed partial class RoslynLanguageAdapter : ILanguageAdapter
         path.EndsWith("." + query, StringComparison.Ordinal);
 
     private static ISymbol? FindBySignature(Compilation compilation, string signatureQualifiedName)
+    {
+        var signatures = ResolvedSymbols.GetValue(compilation, static _ => new CompilationSymbols()).Signatures;
+        if (signatures.TryGetValue(signatureQualifiedName, out var cached))
+        {
+            return cached;
+        }
+
+        var symbol = ScanForSignature(compilation, signatureQualifiedName);
+        if (symbol is null)
+        {
+            return null;
+        }
+
+        // A handle can survive an Epoch change. The resolved symbol belongs to
+        // its immutable compilation and is eligible for collection with it.
+        return RememberSymbol(signatures, signatureQualifiedName, symbol);
+    }
+
+    private static ISymbol RememberSymbol(ConcurrentDictionary<string, ISymbol> symbols, string key, ISymbol symbol)
+    {
+        if (symbols.Count >= MaxCachedSymbols)
+        {
+            symbols.Clear();
+        }
+
+        return symbols.GetOrAdd(key, symbol);
+    }
+
+    private sealed class CompilationSymbols
+    {
+        public ConcurrentDictionary<string, ISymbol> Names { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, ISymbol> Signatures { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static ISymbol? ScanForSignature(Compilation compilation, string signatureQualifiedName)
     {
         var fileSuffix = signatureQualifiedName.LastIndexOf("|file:", StringComparison.Ordinal);
         var displaySignature = fileSuffix < 0 ? signatureQualifiedName : signatureQualifiedName[..fileSuffix];

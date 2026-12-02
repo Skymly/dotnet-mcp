@@ -95,9 +95,9 @@ public sealed partial class FSharpSymbolQueryService
         FSharpWorkspaceSnapshot snapshot, FSharpProjectSnapshot project, string path, string text,
         CancellationToken cancellationToken)
     {
-        var options = _checker.GetParsingOptionsFromProjectOptions(OptionsFor(snapshot, project, snapshot.Epoch)).Item1;
+        var options = _checker.Value.GetParsingOptionsFromProjectOptions(OptionsFor(snapshot, project, snapshot.Epoch)).Item1;
         return await FSharpAsync.StartAsTask(
-            _checker.ParseFile(path, SourceText.ofString(text), options, null, null),
+            _checker.Value.ParseFile(path, SourceText.ofString(text), options, null, null),
             taskCreationOptions: null, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 

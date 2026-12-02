@@ -38,10 +38,14 @@ public sealed class LanguageAdapters
 
     public ILanguageAdapter? ForProjectId(Solution solution, string projectId)
     {
-        var project = solution.Projects.FirstOrDefault(p =>
-            string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase));
+        var project = FindProjectById(solution, projectId);
         return project is null ? null : ForProject(project);
     }
+
+    internal static Project? FindProjectById(Solution solution, string? projectId) =>
+        projectId?.Length == 36 && Guid.TryParseExact(projectId, "D", out var id) && id != Guid.Empty
+            ? solution.GetProject(ProjectId.CreateFromSerialized(id))
+            : null;
 
     public ILanguageAdapter? ForProjectId(IWorkspaceSession session, string projectId)
     {
@@ -107,13 +111,18 @@ public sealed class LanguageAdapters
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
         {
-            var projects = session.Solution.Projects.Select(p => p.Name)
-                .Concat(session.FSharpSnapshot.Projects.Select(p => p.Name))
-                .Distinct(StringComparer.Ordinal).ToArray();
-            var coverage = projects.Length == 0 ? "" : $" Scope coverage unverified: {string.Join(", ", projects)}.";
+            var projects = session.Solution.Projects.Select(p => (Id: p.Id.Id.ToString("D"), p.Name))
+                .Concat(session.FSharpSnapshot.Projects.Select(p => (Id: p.ProjectId, p.Name)))
+                .Where(p => string.IsNullOrWhiteSpace(projectId) || string.Equals(p.Id, projectId, StringComparison.OrdinalIgnoreCase))
+                .DistinctBy(p => p.Id)
+                .ToArray();
+            var coverage = projects.Length == 0 ? "" : $" Scope coverage unverified: {string.Join(", ", projects.Take(5).Select(p => p.Name))}.";
             return (null, new SoftBudgetExceededError(
                 $"Timed out while resolving '{name}'; project scope was not fully searched.{coverage}",
-                "Pass projectId from workspace_list_projects, or retry symbol_resolve."));
+                "Pass projectId from workspace_list_projects, or retry symbol_resolve.")
+            {
+                PartialResolve = new([], projects.Select(p => p.Id).ToArray()),
+            });
         }
         finally
         {

@@ -35,7 +35,11 @@ public class ResolveBudgetSeamTests
                 if (id is not null) arguments["projectId"] = id;
                 var result = await fx.Client.CallToolAsync("symbol_resolve", arguments);
                 Assert.True(result.IsError is true, InProcessMcpFixture.TextOf(result));
-                Assert.Contains("SoftBudgetExceeded", InProcessMcpFixture.TextOf(result), StringComparison.Ordinal);
+                var error = InProcessMcpFixture.Deserialize<PolicyErrorDto>(result);
+                Assert.Equal("SoftBudgetExceeded", error.Error);
+                Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<SymbolResolveResultDto>>(error.Candidates));
+                var incomplete = Assert.IsAssignableFrom<IReadOnlyList<string>>(error.IncompleteProjectIds);
+                Assert.Equal(id is null ? projects.Select(p => p.ProjectId).Order().ToArray() : [id], incomplete.Order());
             }
         }
         finally

@@ -32,7 +32,8 @@ public sealed class SymbolTools
     [McpServerTool(Name = "symbol_resolve", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description(
         "Resolve a C# / VB / F# symbol by name or FQN in the ready workspace and return a verifiable SymbolHandle " +
         "plus a lightweight summary (no member tree). 'Type.Member' names resolve members directly; " +
-        "optional projectId from workspace_list_projects disambiguates multi-TFM / multi-project hits.")]
+        "optional projectId from workspace_list_projects disambiguates multi-TFM / multi-project hits. " +
+        "An unscoped search cut short by its budget includes verified candidates and incompleteProjectIds.")]
     public async Task<CallToolResult> SymbolResolve(
         [Description("Type or member name / FQN (e.g. SampleLib.Calculator or Calculator.Clear); 'Type.Member' resolves the member.")]
         string name,
@@ -54,7 +55,17 @@ public sealed class SymbolTools
 
         if (error is not null)
         {
-            return McpToolEnvelope.ErrorResult(McpToolEnvelope.ToPolicyError(error));
+            var policyError = McpToolEnvelope.ToPolicyError(error);
+            if (error.PartialResolve is { } partial)
+            {
+                policyError = policyError with
+                {
+                    Candidates = partial.Candidates.Select(ToDto).ToArray(),
+                    IncompleteProjectIds = partial.IncompleteProjectIds,
+                };
+            }
+
+            return McpToolEnvelope.ErrorResult(policyError);
         }
 
         return McpToolEnvelope.OkResult(ToDto(success!));
@@ -578,7 +589,10 @@ public sealed class SymbolTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.RenamePreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles), session!.Epoch);
+            draft.InvalidatedHandles)
+        {
+            AffectedProjectIds = session.GetAffectedProjectIds(draft.Documents.Select(static d => d.Path)),
+        }, session.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -593,6 +607,7 @@ public sealed class SymbolTools
             NewName = draft.NewName,
             Documents = ToDocumentDtos(held.Value.Documents),
             InvalidatedHandles = held.Value.InvalidatedHandles,
+            AffectedProjectIds = held.Value.AffectedProjectIds,
             UnverifiedXamlMentions = draft.UnverifiedXamlMentions is { Count: > 0 } mentions
                 ? mentions.Select(static m => new UnverifiedXamlMentionDto
                 {
@@ -623,7 +638,8 @@ public sealed class SymbolTools
     [McpServerTool(Name = "symbol_apply_rename", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description(
         "Apply a still-valid C# / VB / F# rename preview. Writes only the documents listed in that preview — " +
         "handwritten sources plus any registered XAML documents the preview sliced — all of which " +
-        "must already exist inside a trusted root. Uses WriteSuppression and advances the workspace Epoch. " +
+        "must already exist inside a trusted root. Advances the workspace Epoch and returns affectedProjectIds " +
+        "for targeted project_diagnostics checks. " +
         "There is no apply path that skips preview. Refuses with SourceEncodingRefused, and writes nothing, when a listed document has no BOM and is not valid UTF-8. Not a generic write / patch / shell tool.")]
     public Task<CallToolResult> SymbolApplyRename(
         [Description("previewId from symbol_preview_rename (current Epoch, unexpired).")]
@@ -649,7 +665,8 @@ public sealed class SymbolTools
             PreviewId = applied.Value!.PreviewId,
             Epoch = applied.Value.Epoch,
             WrittenPaths = applied.Value.WrittenPaths,
-            InvalidatedHandles = applied.Value.InvalidatedHandles
+            InvalidatedHandles = applied.Value.InvalidatedHandles,
+            AffectedProjectIds = applied.Value.AffectedProjectIds
         }));
     }
 
