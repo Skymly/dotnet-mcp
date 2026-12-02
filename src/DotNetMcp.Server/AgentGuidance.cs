@@ -34,9 +34,8 @@ internal static class AgentGuidance
         "never writes, metadata-name strings, unbound attribute names, docs, and PublicAPI hits " +
         "(doc hits need includeDocMentions). For rename verification, pass each affectedProjectIds entry " +
         "as projectId to project_diagnostics.\n" +
-        "Positions are 1-based line / column in UTF-16 code units; endColumn is exclusive. A position " +
-        "from one tool feeds the next verbatim. Paged results return nextCursor — continue from it " +
-        "instead of restarting.";
+        "Lines and columns are 1-based. Columns count UTF-16 code units and endColumn is exclusive. " +
+        "Pass positions between tools unchanged. Use nextCursor for the next page.";
 }
 
 /// <summary>

@@ -357,16 +357,17 @@ public class AgentGuidanceSeamTests
             Assert.Contains(term, snippet, StringComparison.Ordinal);
             Assert.Contains(term, readme, StringComparison.Ordinal);
         }
-        var chineseStart = readme.IndexOf("## 中文", StringComparison.Ordinal);
-        Assert.True(chineseStart >= 0);
-        var english = readme[..chineseStart];
-        var chinese = readme[chineseStart..];
-        foreach (var term in new[] { "workspace_open", "workspace_status", "loading", "ready", "failed", "cancelled", "idle", "errorCode", "suggestedAction" })
+        foreach (var file in new[] { "README.md", "README.zh-CN.md", "README.zh-TW.md", "README.ja.md" })
         {
-            Assert.Contains(term, english, StringComparison.Ordinal);
-            Assert.Contains(term, chinese, StringComparison.Ordinal);
+            var loop = Assert.Single(File.ReadLines(Path.Combine(root, file)), line =>
+                line.Contains("workspace_open", StringComparison.Ordinal) &&
+                line.Contains("workspace_status", StringComparison.Ordinal) &&
+                line.Contains("symbol_resolve", StringComparison.Ordinal));
+            foreach (var term in new[] { "loading", "ready", "failed", "cancelled", "idle", "errorCode", "suggestedAction" })
+            {
+                Assert.Contains(term, loop, StringComparison.Ordinal);
+            }
         }
-        Assert.Contains("F#", chinese, StringComparison.Ordinal);
     }
 
     private static string RenderedText(GetPromptResult result)
