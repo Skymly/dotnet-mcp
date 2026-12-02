@@ -116,6 +116,23 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             LanguageNames.CSharp,
             filePath: projectFilePath));
         solution = solution.AddDocument(hostDoc, "ComLib.cs", SourceText.From(hostSource), filePath: Path.Combine(projectDir, "ComLib.cs"));
+        solution = solution.AddDocument(
+            DocumentId.CreateNewId(hostId),
+            "Impostor.cs",
+            SourceText.From("""
+                [assembly: Impostor.ImportedFromTypeLib]
+                [assembly: Impostor.PrimaryInteropAssembly]
+                namespace Impostor;
+                public sealed class ComImportAttribute : System.Attribute { }
+                public sealed class TypeIdentifierAttribute : System.Attribute { }
+                public sealed class ImportedFromTypeLibAttribute : System.Attribute { }
+                public sealed class PrimaryInteropAssemblyAttribute : System.Attribute { }
+                [ComImport]
+                public sealed class Plain { }
+                [TypeIdentifier]
+                public sealed class PlainTypeIdentifier { }
+                """),
+            filePath: Path.Combine(projectDir, "Impostor.cs"));
         solution = solution.WithProjectCompilationOptions(hostId, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         foreach (var metadata in refs)
         {
@@ -970,8 +987,8 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
     }
 
     public static FakeSolutionLoader ImmediateWithAvalonia(
-        string projectFilePath = @"C:\fake\AvaloniaApp.csproj") =>
-        new(TimeSpan.Zero, () => CreateAvaloniaLoaded(projectFilePath));
+        string projectFilePath = @"C:\fake\AvaloniaApp.csproj", bool includeNameGenerator = true) =>
+        new(TimeSpan.Zero, () => CreateAvaloniaLoaded(projectFilePath, includeNameGenerator));
 
     public static FakeSolutionLoader ImmediateWithMaui(
         string projectFilePath = @"C:\fake\MauiApp.csproj") =>
@@ -988,7 +1005,8 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
     /// <summary>
     /// Avalonia-shaped code-behind type for x:Class resolution. Does not load WPF/MAUI/WinUI.
     /// </summary>
-    public static LoadedSolution CreateAvaloniaLoaded(string projectFilePath = @"C:\fake\AvaloniaApp.csproj")
+    public static LoadedSolution CreateAvaloniaLoaded(
+        string projectFilePath = @"C:\fake\AvaloniaApp.csproj", bool includeNameGenerator = true)
     {
         var workspace = new AdhocWorkspace();
         var appId = ProjectId.CreateNewId();
@@ -1105,10 +1123,13 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
         solution = solution.AddMetadataReference(appId, runtime);
         solution = solution.AddMetadataReference(controlsId, runtime);
         solution = solution.AddProjectReference(appId, new ProjectReference(controlsId));
-        var generatorAssemblyPath = typeof(Avalonia.NameGenerator.NameGenerator).Assembly.Location;
-        solution = solution.AddAnalyzerReference(
-            appId,
-            new AnalyzerFileReference(generatorAssemblyPath, TestAnalyzerAssemblyLoader.Instance));
+        if (includeNameGenerator)
+        {
+            var generatorAssemblyPath = typeof(Avalonia.NameGenerator.NameGenerator).Assembly.Location;
+            solution = solution.AddAnalyzerReference(
+                appId,
+                new AnalyzerFileReference(generatorAssemblyPath, TestAnalyzerAssemblyLoader.Instance));
+        }
 
         if (!workspace.TryApplyChanges(solution))
         {
@@ -1361,6 +1382,16 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             public class Vm
             {
                 public string Title { get; set; } = "";
+            }
+
+            public class PageModel
+            {
+                public string Caption { get; set; } = "";
+            }
+
+            public class OtherModel
+            {
+                public string Caption { get; set; } = "";
             }
             """);
         File.WriteAllText(controlsPath, """
@@ -2418,23 +2449,30 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
             {
                 public abstract void Draw();
                 public abstract int Size { get; }
+                public virtual string Label() => "shape";
             }
 
             public class Circle : Shape
             {
                 public override void Draw() { }
                 public override int Size => 1;
+                public override string Label() => "circle";
             }
 
             public class Square : Shape
             {
                 public override void Draw() { }
                 public override int Size => 2;
+                public new string Label() => "square";
             }
 
             public class SpecialCircle : Circle
             {
             }
+
+            public class Base<T> { }
+            public interface IStore<T> { }
+            public class StringDerived : Base<int>, IStore<string> { }
             """;
 
         var projectDir = Path.GetDirectoryName(projectFilePath) ?? @"C:\fake";
@@ -3386,4 +3424,3 @@ public sealed partial class FakeSolutionLoader : ISolutionLoader
         return solution;
     }
 }
-

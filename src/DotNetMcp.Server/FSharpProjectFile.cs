@@ -13,8 +13,9 @@ internal sealed record FSharpDefineEvaluation(IReadOnlyList<string> Defines, Dat
 
 internal static class FSharpProjectFile
 {
-    public static IReadOnlyList<string> ReadCompilePaths(string fsprojPath)
+    public static IReadOnlyList<string> ReadCompilePaths(string fsprojPath, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!File.Exists(fsprojPath))
         {
             return [];
@@ -34,6 +35,7 @@ internal static class FSharpProjectFile
         var paths = new List<string>();
         foreach (var include in document.Descendants().Where(e => e.Name.LocalName == "Compile"))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var spec = (string?)include.Attribute("Include");
             if (string.IsNullOrWhiteSpace(spec))
             {

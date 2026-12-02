@@ -5,6 +5,21 @@ namespace DotNetMcp.Tests;
 public class FindHitCacheTests
 {
     [Fact]
+    public void stale_write_cannot_repopulate_after_epoch_advance_or_evict_new_results()
+    {
+        var cache = new FindHitCache();
+        cache.SetByDocument(7, "old", "scope", new[] { new[] { "old" } });
+        cache.AdvanceTo(8);
+        cache.SetByDocument(7, "late-before", "scope", new[] { new[] { "late" } });
+        Assert.False(cache.TryGetByDocument<string>(7, "late-before", "scope", out _));
+        cache.SetByDocument(8, "new", "scope", new[] { new[] { "new" } });
+        cache.SetByDocument(7, "late-after", "scope", new[] { new[] { "late" } });
+        Assert.False(cache.TryGetByDocument<string>(7, "late-after", "scope", out _));
+        Assert.True(cache.TryGetByDocument<string>(8, "new", "scope", out var current));
+        Assert.Equal("new", Assert.Single(Assert.Single(current!)));
+    }
+
+    [Fact]
     public void set_by_document_hits_same_document_and_epoch()
     {
         var cache = new FindHitCache();

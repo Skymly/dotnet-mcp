@@ -104,7 +104,9 @@ public sealed partial class RoslynLanguageAdapter
                 continue;
             }
 
-            hits.Add(hit!);
+            var (owner, symbol) = await SourceOwnerAsync(solution, hit!.Project, hit.Symbol, cancellationToken)
+                .ConfigureAwait(false);
+            hits.Add(hit with { Project = owner, Symbol = symbol });
         }
 
         if (hits.Count == 0)
@@ -115,7 +117,7 @@ public sealed partial class RoslynLanguageAdapter
         }
 
         var distinct = hits
-            .GroupBy(hit => hit.Symbol.ToDisplayString(SymbolDisplayFormats.SignatureQualified))
+            .GroupBy(hit => HandleSignature(hit.Symbol))
             .Select(group => group.First())
             .ToList();
         if (distinct.Count > 1)

@@ -22,6 +22,11 @@ public sealed class MarkerGenerator : IIncrementalGenerator
                 {
                     public static string Who => "CustomGenerator.MarkerGenerator";
                 }
+
+                internal static class GeneratedConsumer
+                {
+                    public static string Use() => CustomMarker.Who;
+                }
                 """,
                 Encoding.UTF8));
         });

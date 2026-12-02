@@ -29,7 +29,7 @@ public sealed class DiagnosticTools
         "List built-in CodeFixes from Microsoft.CodeAnalysis C# / VB Features for one project_diagnostics occurrence. " +
         "Does not include CodeFixes from project analyzer assemblies. " +
         "Locator is projectId + diagnosticId + optional filePath/span. Positions use the unified model: 1-based lines and 1-based UTF-16 columns, end column exclusive — the line/column/endLine/endColumn from a project_diagnostics row can be passed verbatim. " +
-        "Returns Epoch. Each fixIndex is valid only for that Epoch; if the workspace Epoch advances, diagnostics_preview_fix fails with FixListEpochMismatch instead of selecting another action. " +
+        "Returns Epoch and an actionId for each fixIndex. Pass both values from the same row to preview; stale selections fail with FixListEpochMismatch. " +
         "Zero fixes is success with an empty list and means no built-in fix, not that project analyzers have none. " +
         "F# projects return FixLanguageNotSupported. Does not write disk.")]
     public async Task<CallToolResult> DiagnosticsListFixes(
@@ -86,6 +86,7 @@ public sealed class DiagnosticTools
             Items = success!.Items.Select(i => new DiagnosticFixItemDto
             {
                 FixIndex = i.FixIndex,
+                ActionId = i.ActionId,
                 Title = i.Title,
                 EquivalenceKey = i.EquivalenceKey
             }).ToArray(),
@@ -102,7 +103,7 @@ public sealed class DiagnosticTools
     [McpServerTool(Name = "diagnostics_preview_fix", ReadOnly = true, Destructive = false, Idempotent = false, OpenWorld = false), Description(
         "Preview applying one Diagnostic fix as a Workspace Edit. " +
         "Locator positions use the unified model — 1-based line/column, endColumn exclusive — so a project_diagnostics row feeds this tool verbatim. " +
-        "fixIndex must come from diagnostics_list_fixes for this locator on the current Epoch. " +
+        "fixIndex and actionId must come from the same diagnostics_list_fixes row for this locator on the current Epoch. " +
         "If that Epoch has advanced, fails with FixListEpochMismatch and does not select another action. " +
         "Returns previewId bound to the current Epoch + TTL. Does not write disk. " +
         "scope=occurrence (default), scope=document, or scope=project for Fix all with the same EquivalenceKey. " +
@@ -116,6 +117,8 @@ public sealed class DiagnosticTools
         string diagnosticId,
         [Description("fixIndex from diagnostics_list_fixes on this Epoch. Stale indexes fail with FixListEpochMismatch.")]
         int fixIndex,
+        [Description("actionId from the same diagnostics_list_fixes row as fixIndex.")]
+        string actionId,
         [Description("Optional source file path from project_diagnostics.")]
         string? filePath = null,
         [Description("Optional 1-based line from project_diagnostics.")]
@@ -149,6 +152,7 @@ public sealed class DiagnosticTools
                 endLine,
                 endColumn,
                 fixIndex,
+                actionId,
                 scope,
                 cancellationToken)
             .ConfigureAwait(false);
@@ -160,7 +164,7 @@ public sealed class DiagnosticTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.FixPreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles));
+            draft.InvalidatedHandles), session!.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -208,7 +212,7 @@ public sealed class DiagnosticTools
             return Task.FromResult(notReady!);
         }
 
-        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.FixPreview);
+        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.FixPreview, cancellationToken);
         if (applied.Error is not null)
         {
             return Task.FromResult(McpToolEnvelope.ErrorResult(applied.Error));

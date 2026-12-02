@@ -277,7 +277,7 @@ public class ToolchainDocumentGateTests
             Assert.True(ToolchainRoots.Discover().Contains(packageDoc));
 
             var outcome = fx.WorkspaceHost.WriteDeclaredPaths(
-                [new WorkspaceEditDocument(packageDoc, diskText, diskText + "//tampered")]);
+                [new WorkspaceEditDocument(packageDoc, diskText, diskText + "//tampered")], fx.WorkspaceHost.CurrentEpoch);
 
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PathOutsideTrustedRoots, outcome.Error!.Error);
@@ -306,8 +306,9 @@ public class ToolchainDocumentGateTests
             Environment.SetEnvironmentVariable("NUGET_PACKAGES", packages);
             Assert.True(ToolchainRoots.Discover().Contains(packageDoc));
 
+            var writer = new RefusingWriter();
             var edits = new WorkspaceEdit(
-                new RefusingWriter(),
+                writer,
                 TrustedRoots.Create([root]),
                 TimeProvider.System,
                 TimeSpan.FromMinutes(5));
@@ -315,7 +316,7 @@ public class ToolchainDocumentGateTests
             var outcome = edits.Preview(new WorkspaceEditDraft(
                 WorkspaceEditKind.RenamePreview,
                 [new WorkspaceEditDocument(packageDoc, "old", "new")],
-                []));
+                []), writer.CurrentEpoch);
 
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PreviewPathOutsideTrustedRoots, outcome.Error!.Error);
@@ -464,7 +465,7 @@ public class ToolchainDocumentGateTests
         public bool PathExists(string path) => File.Exists(path);
 
         public WorkspaceEditOutcome<long> WriteDeclaredPaths(
-            IReadOnlyList<WorkspaceEditDocument> documents) =>
+            IReadOnlyList<WorkspaceEditDocument> documents, long expectedEpoch, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Write must not be reached for a refused preview.");
     }
 }

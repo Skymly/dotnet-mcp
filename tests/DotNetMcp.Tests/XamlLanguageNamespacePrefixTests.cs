@@ -27,7 +27,7 @@ public class XamlLanguageNamespacePrefixTests
         {
             await using var fx = new InProcessMcpFixture(
                 TestTrustedRoots.Create(root),
-                FakeSolutionLoader.ImmediateWithAvalonia());
+                FakeSolutionLoader.ImmediateWithAvalonia(includeNameGenerator: false));
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
 
             var result = await fx.Client.CallToolAsync(

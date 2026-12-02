@@ -25,9 +25,7 @@ public class P0CodeRefactoringExitGateSeamTests
                 "symbol_apply_refactoring",
                 new Dictionary<string, object?> { ["previewId"] = preview.PreviewId });
             Assert.True(apply.IsError is not true, InProcessMcpFixture.TextOf(apply));
-            Assert.True(
-                CodeRefactoringSeamTests.LooksLikeEncapsulate(
-                    await File.ReadAllTextAsync(Path.Combine(projectDir, "Widget.cs"))));
+            Assert.True(await CodeRefactoringSeamTests.EncapsulatedOnDiskAsync(fx));
         }
         finally
         {

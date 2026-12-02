@@ -320,7 +320,9 @@ public sealed class ProjectTools
             EndColumn = d.EndColumn,
             ProjectId = d.ProjectId,
             Error = d.Error,
-            SuggestedAction = d.SuggestedAction
+            SuggestedAction = d.SuggestedAction,
+            Start = d.Start,
+            Length = d.Length
         }).ToArray(),
         Truncated = result.Page.Truncated,
         NextCursor = result.Page.NextCursor,

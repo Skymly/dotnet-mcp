@@ -4,6 +4,7 @@ using DotNetMcp.Server;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
@@ -15,6 +16,107 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class SymbolSourceSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public SymbolSourceSeamTests(ITestOutputHelper output) => _output = output;
+
+    [Theory]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    [InlineData("\n")]
+    [InlineData("\u0085")]
+    [InlineData("\u2028")]
+    [InlineData("\u2029")]
+    public async Task source_coordinates_and_truncation_follow_roslyn_unicode_line_breaks(string lineBreak)
+    {
+        var root = CreateTempDir("unicode-lines");
+        var solutionPath = Path.Combine(root, "App.slnx");
+        var path = Path.Combine(root, "Host.cs");
+        var source = "// 😀\rnamespace DocLib;\u0085public class Widget\u2028{\r\n" +
+            "    public int Add()" + lineBreak + "    {\u2029        return 1;\n    }\r\n}\n";
+        await File.WriteAllTextAsync(solutionPath, "<Solution></Solution>");
+        try
+        {
+            var loader = new FakeSolutionLoader(TimeSpan.Zero, () =>
+            {
+                var loaded = FakeSolutionLoader.CreateDynamicLoaded(Path.Combine(root, "DocLib.csproj"));
+                var document = loaded.Solution.Projects.Single().Documents.Single();
+                Assert.True(loaded.Workspace.TryApplyChanges(
+                    loaded.Solution.WithDocumentText(document.Id, SourceText.From(source))));
+                return new LoadedSolution(loaded.Workspace, loaded.Workspace.CurrentSolution, warnings: []);
+            });
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), loader);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solutionPath);
+            var resolved = await fx.Client.CallToolAsync("symbol_resolve_at",
+                new Dictionary<string, object?> { ["path"] = path, ["line"] = 5, ["column"] = 16 });
+            Assert.True(resolved.IsError is not true, InProcessMcpFixture.TextOf(resolved));
+            var handle = InProcessMcpFixture.Deserialize<SymbolResolveAtResultDto>(resolved).Handle;
+            var full = await SourceAsync(fx, handle, maxChars: 1000);
+            var declaration = Assert.Single(full.Declarations);
+            _output.WriteLine($"source full: ({declaration.Line},{declaration.Column})-({declaration.EndLine},{declaration.EndColumn}), length={declaration.Text.Length}");
+            Assert.Equal("public int Add()" + lineBreak + "    {\u2029        return 1;\n    }", declaration.Text);
+            Assert.Equal((5, 5, 8, 6), (declaration.Line, declaration.Column, declaration.EndLine, declaration.EndColumn));
+            Assert.False(full.Truncated);
+            var partial = await SourceAsync(fx, handle, maxChars: 16 + lineBreak.Length);
+            var cut = Assert.Single(partial.Declarations);
+            _output.WriteLine($"source cut: ({cut.Line},{cut.Column})-({cut.EndLine},{cut.EndColumn}), length={cut.Text.Length}, budget={16 + lineBreak.Length}");
+            Assert.Equal("public int Add()" + lineBreak, cut.Text);
+            Assert.Equal((5, 5, 6, 1), (cut.Line, cut.Column, cut.EndLine, cut.EndColumn));
+            Assert.True(cut.Truncated);
+            Assert.True(partial.Truncated);
+            if (lineBreak == "\r\n")
+            {
+                var insidePair = await SourceAsync(fx, handle, maxChars: 17);
+                var beforePair = Assert.Single(insidePair.Declarations);
+                Assert.Empty(beforePair.Text);
+                Assert.Equal((5, 5, 5, 5),
+                    (beforePair.Line, beforePair.Column, beforePair.EndLine, beforePair.EndColumn));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task partial_method_source_contains_definition_and_implementation()
+    {
+        using var workspace = new AdhocWorkspace();
+        var project = ProjectId.CreateNewId();
+        var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(
+            project, VersionStamp.Create(), "DocLib", "DocLib", LanguageNames.CSharp,
+            filePath: @"C:\fake\DocLib.csproj"));
+        solution = solution.AddDocument(DocumentId.CreateNewId(project), "Declaration.cs",
+            SourceText.From("namespace DocLib; public partial class C { public partial int Value(); public partial int P { get; } }"),
+            filePath: @"C:\fake\Declaration.cs");
+        solution = solution.AddDocument(DocumentId.CreateNewId(project), "Implementation.cs",
+            SourceText.From("namespace DocLib; public partial class C { public partial int Value() => 27; public partial int P { get => 27; } }"),
+            filePath: @"C:\fake\Implementation.cs");
+        solution = solution.WithProjectCompilationOptions(project, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        solution = solution.AddMetadataReference(project, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        Assert.True(workspace.TryApplyChanges(solution));
+        var compilation = await workspace.CurrentSolution.GetProject(project)!.GetCompilationAsync();
+        Assert.DoesNotContain(compilation!.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+        var loaded = new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+        var languages = new LanguageAdapters([new RoslynLanguageAdapter(new GeneratorQueryService())]);
+        using var session = new WorkspaceSession(loaded, epoch: 1);
+        var handle = await ResolveHandleAsync(session, languages, "DocLib.C.Value");
+        var (success, error) = await languages.GetSourceAsync(session, handle, maxChars: null);
+        Assert.Null(error);
+        Assert.Equal(2, success!.Declarations.Count);
+        Assert.Equal("public partial int Value();", success.Declarations[0].Text);
+        Assert.Equal("public partial int Value() => 27;", success.Declarations[1].Text);
+        Assert.EndsWith("Declaration.cs", success.Declarations[0].FilePath, StringComparison.Ordinal);
+        Assert.EndsWith("Implementation.cs", success.Declarations[1].FilePath, StringComparison.Ordinal);
+        var propertyHandle = await ResolveHandleAsync(session, languages, "DocLib.C.P");
+        var (property, propertyError) = await languages.GetSourceAsync(session, propertyHandle, maxChars: null);
+        Assert.Null(propertyError);
+        Assert.Equal(2, property!.Declarations.Count);
+        Assert.Equal("public partial int P { get; }", property.Declarations[0].Text);
+        Assert.Equal("public partial int P { get => 27; }", property.Declarations[1].Text);
+    }
+
     [Fact]
     public async Task csharp_method_source_includes_xml_doc_and_attributes_verbatim()
     {

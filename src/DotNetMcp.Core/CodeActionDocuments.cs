@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CodeActions;
+using Microsoft.CodeAnalysis.CodeRefactorings;
 
 namespace DotNetMcp.Core;
 
@@ -130,6 +131,15 @@ public static class CodeActionDocuments
             types = ex.Types.Where(static t => t is not null).Cast<Type>().ToArray();
         }
 
+        if (typeof(TProvider) == typeof(CodeRefactoringProvider))
+        {
+            var shared = Assembly.Load("Microsoft.CodeAnalysis.Features")
+                .GetType("Microsoft.CodeAnalysis.EncapsulateField.EncapsulateFieldRefactoringProvider");
+            if (shared is not null)
+            {
+                types = [.. types, shared];
+            }
+        }
         var list = new List<TProvider>();
         foreach (var type in types)
         {

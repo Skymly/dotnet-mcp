@@ -53,7 +53,7 @@ public sealed class CompilationLru
         CancellationToken cancellationToken = default)
     {
         Task<Compilation> pending;
-        var owner = false;
+        TaskCompletionSource<Compilation>? owner = null;
         lock (_gate)
         {
             if (TryGetAndTouch(project.Id, out var existing))
@@ -69,68 +69,69 @@ public sealed class CompilationLru
             else
             {
                 Misses++;
-                // Decouple the shared factory from any single caller token (A cancel must not
-                // fault B's wait, and a successful compile must still enter the LRU).
-                pending = factory(project, CancellationToken.None);
+                owner = new TaskCompletionSource<Compilation>(TaskCreationOptions.RunContinuationsAsynchronously);
+                pending = owner.Task;
                 _inflight[project.Id] = pending;
-                owner = true;
             }
         }
 
-        Compilation compilation;
+        if (owner is not null)
+        {
+            _ = CompleteAsync(project, factory, owner);
+        }
+        var compilation = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (owner is null)
+        {
+            lock (_gate)
+            {
+                Hits++;
+                if (_map.TryGetValue(project.Id, out var existing) && ReferenceEquals(existing, compilation))
+                    Touch(project.Id);
+            }
+        }
+        return compilation;
+    }
+
+    private async Task CompleteAsync(
+        Project project,
+        Func<Project, CancellationToken, Task<Compilation>> factory,
+        TaskCompletionSource<Compilation> completion)
+    {
         try
         {
-            compilation = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !pending.IsCompleted)
-        {
-            throw;
-        }
-        catch
-        {
-            ClearInflight(project.Id, pending);
-            throw;
-        }
+            var compilation = await factory(project, CancellationToken.None).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _inflight.Remove(project.Id);
+                if (_capacity is int cap && _map.Count >= cap)
+                {
+                    var oldest = _order.Last!;
+                    _order.RemoveLast();
+                    _map.Remove(oldest.Value);
+                    Evictions++;
+                }
 
-        lock (_gate)
+                _map[project.Id] = compilation;
+                _order.AddFirst(project.Id);
+            }
+            completion.TrySetResult(compilation);
+        }
+        catch (OperationCanceledException ex)
         {
-            if (_inflight.TryGetValue(project.Id, out var current) && ReferenceEquals(current, pending))
+            lock (_gate)
             {
                 _inflight.Remove(project.Id);
             }
-
-            if (TryGetAndTouch(project.Id, out var existing))
-            {
-                if (!owner)
-                {
-                    Hits++;
-                }
-
-                return existing;
-            }
-
-            if (_capacity is int cap && _map.Count >= cap)
-            {
-                var oldest = _order.Last!;
-                _order.RemoveLast();
-                _map.Remove(oldest.Value);
-                Evictions++;
-            }
-
-            _map[project.Id] = compilation;
-            _order.AddFirst(project.Id);
-            return compilation;
+            completion.TrySetCanceled(ex.CancellationToken);
         }
-    }
-
-    private void ClearInflight(ProjectId id, Task<Compilation> pending)
-    {
-        lock (_gate)
+        catch (Exception ex)
         {
-            if (_inflight.TryGetValue(id, out var current) && ReferenceEquals(current, pending))
+            lock (_gate)
             {
-                _inflight.Remove(id);
+                _inflight.Remove(project.Id);
             }
+            completion.TrySetException(ex);
+            _ = completion.Task.Exception;
         }
     }
 

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Xml;
 using DotNetMcp.Core;
 using Microsoft.CodeAnalysis;
@@ -19,6 +20,7 @@ public sealed class XamlDocumentService
     private readonly LanguageAdapters _languages;
     private readonly RoslynLanguageAdapter _roslyn;
     private readonly SoftBudgetOptions _softBudgets;
+    private readonly ScanCursorCodec _cursorCodec;
 
     internal int XmlnsDefinitionCollections { get; private set; }
 
@@ -26,10 +28,20 @@ public sealed class XamlDocumentService
         LanguageAdapters languages,
         RoslynLanguageAdapter roslyn,
         SoftBudgetOptions? softBudgets = null)
+        : this(languages, roslyn, softBudgets, ScanPageCursor.SharedCodec)
+    {
+    }
+
+    internal XamlDocumentService(
+        LanguageAdapters languages,
+        RoslynLanguageAdapter roslyn,
+        SoftBudgetOptions? softBudgets,
+        ScanCursorCodec cursorCodec)
     {
         _languages = languages;
         _roslyn = roslyn;
         _softBudgets = softBudgets ?? SoftBudgetOptions.Default;
+        _cursorCodec = cursorCodec;
     }
 
     public async Task<(SymbolResolveSuccess? Success, XamlQueryError? XamlError, SymbolQueryError? SymbolError)>
@@ -158,7 +170,8 @@ public sealed class XamlDocumentService
             string bindingPath,
             string? dataType,
             IReadOnlyList<XamlXmlnsMapping> xmlns,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool usePreparedCompilation = false)
     {
         var typeName = dataType;
         if (string.IsNullOrWhiteSpace(typeName))
@@ -185,21 +198,70 @@ public sealed class XamlDocumentService
             typeName = fromContext;
         }
 
-        var resolvedTypeName = ResolveTypeName(typeName.Trim(), xmlns!);
-        var (resolved, symbolError) = await ResolveNameInDocumentProjectAsync(
-                session, root, resolvedTypeName, cancellationToken)
-            .ConfigureAwait(false);
-        if (symbolError is not null)
+        if (!XamlMarkup.TryReadTypeToken(typeName, prefix =>
+                xmlns.FirstOrDefault(mapping => string.Equals(mapping.Prefix, prefix, StringComparison.Ordinal))?.XmlNamespace,
+                out var typeToken))
         {
-            return (null, null, symbolError);
+            return (null, null, new SymbolNotFoundError(
+                $"x:DataType '{typeName}' is not a valid XAML type token.",
+                "Use a type name or a Type markup extension in the XAML namespace."));
         }
-
-        var (startProject, startSymbol, startError) = await _roslyn
-            .ResolveHandleSymbolAsync(session, resolved!.Handle, cancellationToken)
-            .ConfigureAwait(false);
-        if (startError is not null)
+        typeName = typeToken.Value;
+        var resolvedTypeName = ResolveTypeName(typeName, xmlns!);
+        var (mappedType, matchedMapping) = await ResolveMappedTypeAsync(
+            session, typeName.Trim(), xmlns, root.ProjectId, cancellationToken).ConfigureAwait(false);
+        Project? startProject;
+        ISymbol? startSymbol;
+        if (matchedMapping)
         {
-            return (null, null, startError);
+            if (mappedType is null)
+            {
+                return (null, null, new SymbolNotFoundError(
+                    $"No type '{typeName}' was found in its mapped assembly.",
+                    "Check the XAML namespace and assembly reference, then retry."));
+            }
+
+            var fallback = FindRoslynProject(session, root.ProjectId) ??
+                session.Solution.Projects.First(IsRoslynProject);
+            (startProject, startSymbol) = await RoslynLanguageAdapter.SourceOwnerAsync(
+                session.Solution, fallback, mappedType, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var owner = usePreparedCompilation && resolvedTypeName.Contains('.', StringComparison.Ordinal)
+                ? FindRoslynProject(session, root.ProjectId)
+                : null;
+            if (owner is not null)
+            {
+                var compilation = await session.GetCompilationAsync(owner.Id, cancellationToken).ConfigureAwait(false);
+                var type = FindClassType(compilation, resolvedTypeName);
+                if (type is null)
+                    return (null, null, new SymbolNotFoundError(
+                        $"No type '{resolvedTypeName}' was found in the document project.",
+                        "Check x:DataType and the project's references, then retry."));
+                (startProject, startSymbol) = await RoslynLanguageAdapter.SourceOwnerAsync(
+                    session.Solution, owner, type, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var (resolved, symbolError) = await ResolveNameInDocumentProjectAsync(
+                        session, root, resolvedTypeName, cancellationToken)
+                    .ConfigureAwait(false);
+                if (symbolError is not null)
+                {
+                    return (null, null, symbolError);
+                }
+
+                var (project, symbol, startError) = await _roslyn
+                    .ResolveHandleSymbolAsync(session, resolved!.Handle, cancellationToken)
+                    .ConfigureAwait(false);
+                if (startError is not null)
+                {
+                    return (null, null, startError);
+                }
+                startProject = project;
+                startSymbol = symbol;
+            }
         }
 
         if (startSymbol is not ITypeSymbol currentType)
@@ -236,10 +298,12 @@ public sealed class XamlDocumentService
                     "Bind to a public instance property or field."), null);
             }
 
-            var described = _roslyn.DescribeSymbol(lookup.Project, lookup.Member);
+            var (memberProject, member) = await RoslynLanguageAdapter.SourceOwnerAsync(
+                session.Solution, lookup.Project, lookup.Member, cancellationToken).ConfigureAwait(false);
+            var described = _roslyn.DescribeSymbol(memberProject, member);
             segments.Add(new XamlBindingSegment(segment, described.Handle, described.Summary));
             walkType = lookup.MemberType;
-            walkProject = lookup.Project;
+            walkProject = memberProject;
         }
 
         return (segments, null, null);
@@ -262,51 +326,142 @@ public sealed class XamlDocumentService
 
         var epoch = session.Epoch;
         var pageLimit = limit is null or <= 0 ? 50 : Math.Min(limit.Value, 100);
-        if (!SoftBudgetPage.TryReadOffset(cursor, epoch, "xaml_diagnostics", path, out _, out var cursorError))
-        {
+        const string tool = "xaml_diagnostics";
+        if (!SoftBudgetPage.TryReadScan(_cursorCodec, cursor, epoch, tool, path, out var stage, out var unitIndex,
+                out var itemOffset, out var child, out var encodedState, out var cursorError))
             return (null, null, cursorError);
+        DiagnosticScanState state;
+        try
+        {
+            state = cursor is null ? new([], null, []) :
+                JsonSerializer.Deserialize<DiagnosticScanState>(encodedState ?? "") ?? throw new JsonException();
+            if (state.Definitions is null || state.Pending is null || child is not null ||
+                (cursor is not null && stage is not (1 or 2 or 3)))
+                throw new JsonException();
         }
-
+        catch (JsonException)
+        {
+            return (null, null, new StaleCursorError("Cursor XAML diagnostic state is invalid.",
+                "Call xaml_diagnostics again without a cursor."));
+        }
+        if (cursor is null) stage = 1;
         var budget = softBudget ?? _softBudgets.SingleProjectCompile;
         var clock = Stopwatch.StartNew();
-        if (!ShouldStartXmlnsCollection(budget, clock.Elapsed))
+        var projects = session.Solution.Projects.Where(IsRoslynProject).ToArray();
+        var page = new List<DiagnosticItem>();
+        (PagedResult<DiagnosticItem>? Success, XamlQueryError? Error, SymbolQueryError? SymbolError)
+            Finish(bool more, bool budgetHit)
         {
-            return BudgetStopped(epoch, path, pageLimit, cursor);
+            try
+            {
+                return (SoftBudgetPage.Finish(page, more, budgetHit,
+                    () => _cursorCodec.Encode(epoch, tool, path, stage, unitIndex, itemOffset,
+                        state: JsonSerializer.Serialize(state)),
+                    tool, page.Count == 0 && cursor is null
+                        ? "No semantic XAML diagnostics."
+                        : "XAML diagnostic page complete."), null, null);
+            }
+            catch (ScanStateCapacityException)
+            {
+                return (null, null, new SoftBudgetExceededError(
+                    "XAML diagnostic continuation state exceeds the server capacity.",
+                    "Narrow or split the XAML document, or use targeted XAML resolution tools such as xaml_resolve_binding."));
+            }
         }
+        if (stage == 1 && (unitIndex > projects.Length || itemOffset != 0 || state.Pending.Length != 0) ||
+            stage == 2 && (unitIndex != 0 || itemOffset != 0 || state.Pending.Length != 0) ||
+            stage == 3 && (itemOffset > state.Pending.Length || (state.Pending.Length == 0 && itemOffset != 0)))
+            return (null, null, SoftBudgetPage.PastEnd(tool, "the XAML diagnostic scan"));
 
-        var (xmlns, xmlnsError, xmlnsStopped) = await MapXmlnsAsync(
-                session,
-                root!,
-                () => !ShouldStartXmlnsCollection(budget, clock.Elapsed),
-                cancellationToken)
+        if (cursor is null && !ShouldStartXmlnsCollection(budget, clock.Elapsed))
+            return Finish(true, true);
+
+        var processed = false;
+        if (stage == 1)
+        {
+            var definitions = state.Definitions.ToList();
+            var seen = definitions.ToHashSet();
+            while (unitIndex < projects.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (processed && clock.Elapsed >= budget) return Finish(true, true);
+                if (unitIndex == 0) XmlnsDefinitionCollections++;
+                try
+                {
+                    var project = projects[unitIndex];
+                    var compilation = await session.GetCompilationAsync(project.Id, cancellationToken)
+                        .ConfigureAwait(false);
+                    foreach (var definition in CompilationXmlns.GetValue(compilation, ReadXmlnsDefinitions))
+                    {
+                        if (seen.Add(definition)) definitions.Add(definition);
+                    }
+                    var isOwner = string.Equals(project.Id.Id.ToString("D"), root!.ProjectId,
+                        StringComparison.OrdinalIgnoreCase);
+                    var classType = FindClassType(compilation, root.ClassName);
+                    var assemblyName = compilation.AssemblyName ?? project.Name;
+                    if (isOwner && (string.IsNullOrWhiteSpace(root.ClassName) || classType is not null))
+                        state = state with { OwnerAssembly = assemblyName };
+                    if (classType is not null)
+                    {
+                        state = state with { MatchingAssembly = state.MatchingAssembly ?? assemblyName };
+                        var owner = session.Solution.GetProject(classType.ContainingAssembly, cancellationToken) ?? project;
+                        var ownerId = owner.Id.Id.ToString("D");
+                        if (isOwner)
+                            state = state with { ClassProjectId = ownerId };
+                        else if (root.ProjectId is null && !state.ClassAmbiguous)
+                        {
+                            var identity = classType.ContainingAssembly.Identity.ToString();
+                            if (state.ClassIdentity is null)
+                                state = state with { ClassProjectId = ownerId, ClassIdentity = identity };
+                            else if (!string.Equals(state.ClassIdentity, identity, StringComparison.Ordinal))
+                                state = state with { ClassProjectId = null, ClassAmbiguous = true };
+                        }
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                unitIndex++;
+                state = state with { Definitions = [.. definitions] };
+                processed = true;
+            }
+            stage = 2;
+            unitIndex = 0;
+        }
+        if (stage == 2)
+        {
+            if (processed && clock.Elapsed >= budget) return Finish(true, true);
+            var first = projects.FirstOrDefault();
+            var defaultAssembly = state.OwnerAssembly ?? state.MatchingAssembly ?? first?.AssemblyName ?? first?.Name;
+            state = state with { DefaultAssembly = defaultAssembly };
+            stage = 3;
+            processed = true;
+        }
+        if (processed && clock.Elapsed >= budget) return Finish(true, true);
+        if (state.Pending.Length > 0)
+        {
+            var count = Math.Min(pageLimit, state.Pending.Length - itemOffset);
+            page.AddRange(state.Pending.Skip(itemOffset).Take(count));
+            itemOffset += count;
+            if (itemOffset < state.Pending.Length) return Finish(true, false);
+            state = state with { Pending = [] };
+            itemOffset = 0;
+            unitIndex++;
+            if (page.Count == pageLimit || clock.Elapsed >= budget)
+                return Finish(true, clock.Elapsed >= budget);
+        }
+        var xmlns = root!.XmlnsDeclarations.SelectMany(d =>
+            ResolveDeclaration(d.Prefix, d.XmlNamespace, state.DefaultAssembly, state.Definitions)).ToArray();
+        var (items, stoppedEarly, nextUnit, nextOffset, pending, pastEnd) = await CollectSemanticDiagnosticsAsync(
+                session, path, root, xmlns, state.ClassProjectId, clock, budget,
+                unitIndex, pageLimit - page.Count, cancellationToken)
             .ConfigureAwait(false);
-        if (xmlnsError is not null)
-        {
-            return (null, xmlnsError, null);
-        }
-
-        if (xmlnsStopped)
-        {
-            return BudgetStopped(epoch, path, pageLimit, cursor);
-        }
-
-        var (all, stoppedEarly) = await CollectSemanticDiagnosticsAsync(
-                session, path, root!, xmlns!, clock, budget, cancellationToken)
-            .ConfigureAwait(false);
-
-        var (page, pageError) = SoftBudgetPage.Page(
-            all,
-            epoch,
-            budgetHit: clock.Elapsed >= budget,
-            cursor,
-            pageLimit,
-            "xaml_diagnostics",
-            path,
-            "No semantic XAML diagnostics.",
-            "XAML diagnostic page complete.",
-            "the diagnostic list",
-            scanIncomplete: stoppedEarly);
-        return (page, null, pageError);
+        if (pastEnd) return (null, null, SoftBudgetPage.PastEnd(tool, "the XAML element list"));
+        page.AddRange(items);
+        unitIndex = nextUnit;
+        itemOffset = nextOffset;
+        state = state with { Pending = pending };
+        return Finish(stoppedEarly, stoppedEarly && clock.Elapsed >= budget);
     }
 
     public async Task<(IReadOnlyList<XamlXmlnsMapping>? Success, XamlQueryError? Error)> ListXmlnsAsync(
@@ -341,17 +496,6 @@ public sealed class XamlDocumentService
         return (mappings, mapError);
     }
 
-    private async Task<(IReadOnlyList<XamlXmlnsMapping>? Success, XamlQueryError? Error, bool Stopped)> MapXmlnsAsync(
-        IWorkspaceSession session,
-        XamlDocumentRoot root,
-        Func<bool> stopCollection,
-        CancellationToken cancellationToken)
-    {
-        return await MapDeclaredXmlnsAsync(
-                session, root, root.XmlnsDeclarations, stopCollection, cancellationToken)
-            .ConfigureAwait(false);
-    }
-
     internal async Task<(IReadOnlyList<XamlXmlnsMapping>? Success, XamlQueryError? Error, bool Stopped)> MapDeclaredXmlnsAsync(
         IWorkspaceSession session,
         XamlDocumentRoot root,
@@ -377,27 +521,6 @@ public sealed class XamlDocumentService
         }
 
         return (mappings, null, stopped);
-    }
-
-    private static (PagedResult<DiagnosticItem>? Success, XamlQueryError? Error, SymbolQueryError? SymbolError) BudgetStopped(
-        long epoch,
-        string path,
-        int pageLimit,
-        string? cursor)
-    {
-        var (page, pageError) = SoftBudgetPage.Page(
-            Array.Empty<DiagnosticItem>(),
-            epoch,
-            budgetHit: true,
-            cursor,
-            pageLimit,
-            "xaml_diagnostics",
-            path,
-            "No semantic XAML diagnostics.",
-            "XAML diagnostic page complete.",
-            "the diagnostic list",
-            scanIncomplete: true);
-        return (page, null, pageError);
     }
 
     internal static bool ShouldStartXmlnsCollection(TimeSpan budget, TimeSpan elapsed) =>
@@ -812,7 +935,9 @@ public sealed class XamlDocumentService
                 var dataType = GetXamlDirective(reader, "DataType");
                 if (!string.IsNullOrWhiteSpace(dataType))
                 {
-                    return dataType.Trim();
+                    return XamlMarkup.TryReadTypeToken(dataType, reader.LookupNamespace, out var token)
+                        ? token.Value
+                        : dataType.Trim();
                 }
             }
         }
@@ -872,41 +997,40 @@ public sealed class XamlDocumentService
         return names;
     }
 
-    private async Task<(List<DiagnosticItem> Items, bool StoppedEarly)> CollectSemanticDiagnosticsAsync(
+    private async Task<(List<DiagnosticItem> Items, bool StoppedEarly, int NextUnit, int NextOffset,
+        DiagnosticItem[] Pending, bool PastEnd)> CollectSemanticDiagnosticsAsync(
         IWorkspaceSession session,
         string path,
         XamlDocumentRoot root,
         IReadOnlyList<XamlXmlnsMapping> xmlns,
+        string? classProjectId,
         Stopwatch clock,
         TimeSpan budget,
+        int startUnit,
+        int pageLimit,
         CancellationToken cancellationToken)
     {
         var items = new List<DiagnosticItem>();
-        var projectId = root.ProjectId
+        var projectId = classProjectId ?? root.ProjectId
             ?? session.Solution.Projects.FirstOrDefault(IsRoslynProject)?.Id.Id.ToString("D")
             ?? "";
 
         INamedTypeSymbol? classType = null;
-        if (!string.IsNullOrWhiteSpace(root.ClassName))
+        if (!string.IsNullOrWhiteSpace(root.ClassName) && FindRoslynProject(session, classProjectId) is { } classProject)
         {
-            var (resolved, _) = await ResolveNameInDocumentProjectAsync(
-                    session, root, root.ClassName, cancellationToken)
-                .ConfigureAwait(false);
-            if (resolved is not null)
+            try
             {
-                var (_, symbol, _) = await _roslyn.ResolveHandleSymbolAsync(session, resolved.Handle, cancellationToken)
-                    .ConfigureAwait(false);
-                classType = symbol as INamedTypeSymbol;
-                projectId = resolved.Summary.ProjectId;
+                var compilation = await session.GetCompilationAsync(classProject.Id, cancellationToken).ConfigureAwait(false);
+                classType = FindClassType(compilation, root.ClassName);
+            }
+            catch (InvalidOperationException)
+            {
             }
         }
 
-        var stoppedEarly = clock.Elapsed >= budget;
-        if (stoppedEarly)
-        {
-            return (items, true);
-        }
-
+        var elementIndex = 0;
+        var processed = false;
+        int[]? lineStarts = null;
         try
         {
             using var reader = CreateReader(root.Text);
@@ -917,12 +1041,6 @@ public sealed class XamlDocumentService
             while (reader.Read())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (clock.Elapsed >= budget)
-                {
-                    stoppedEarly = true;
-                    break;
-                }
-
                 if (reader.NodeType == XmlNodeType.EndElement)
                 {
                     if (dataTypeStack.Count > 0)
@@ -940,7 +1058,9 @@ public sealed class XamlDocumentService
 
                 var dataType = GetXamlDirective(reader, "DataType");
                 var effectiveDataType = !string.IsNullOrWhiteSpace(dataType)
-                    ? dataType.Trim()
+                    ? XamlMarkup.TryReadTypeToken(dataType, reader.LookupNamespace, out var token)
+                        ? token.Value
+                        : string.Empty
                     : currentDataType;
                 if (!reader.IsEmptyElement)
                 {
@@ -948,6 +1068,14 @@ public sealed class XamlDocumentService
                     currentDataType = effectiveDataType;
                 }
 
+                if (elementIndex < startUnit)
+                {
+                    elementIndex++;
+                    continue;
+                }
+                if (processed && clock.Elapsed >= budget)
+                    return (items, true, elementIndex, 0, [], false);
+                var nodeItems = new List<DiagnosticItem>();
                 var prefix = reader.Prefix;
                 var local = reader.LocalName;
                 var unprefixedWindow = prefix.Length == 0 &&
@@ -962,9 +1090,9 @@ public sealed class XamlDocumentService
                     !IsPropertyElementName(local) &&
                     !unprefixedWindow)
                 {
-                    items.Add(Diag("XAML0001", "Error",
+                    nodeItems.Add(Diag("XAML0001", "Error",
                         $"Unknown element '{FormatName(prefix, local)}' given xmlns.",
-                        path, lineInfo, reader.Name.Length, projectId));
+                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                 }
 
                 if (reader.HasAttributes && reader.MoveToFirstAttribute())
@@ -980,9 +1108,9 @@ public sealed class XamlDocumentService
                             var field = classType.GetMembers(named).OfType<IFieldSymbol>().FirstOrDefault();
                             if (field is null)
                             {
-                                items.Add(Diag("XAML0004", "Error",
+                                nodeItems.Add(Diag("XAML0004", "Error",
                                     $"x:Name '{named}' has no matching NameGenerator field on '{classType.ToDisplayString()}'.",
-                                    path, lineInfo, reader.Name.Length, projectId));
+                                    path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                             }
                         }
 
@@ -991,25 +1119,27 @@ public sealed class XamlDocumentService
                             continue;
                         }
 
-                        if (LooksLikeBinding(reader.Value) && !string.IsNullOrWhiteSpace(effectiveDataType))
+                        if (XamlMarkup.TryReadBinding(reader.Value, out var binding) &&
+                            !binding.HasExplicitSource && !string.IsNullOrWhiteSpace(effectiveDataType))
                         {
-                            var bindingPath = ExtractBindingPath(reader.Value);
+                            var bindingPath = binding.Path;
                             if (!string.IsNullOrWhiteSpace(bindingPath))
                             {
                                 var (_, bindError, symbolError) = await ResolveBindingWithXmlnsAsync(
-                                        session, root, path, bindingPath, effectiveDataType, xmlns, cancellationToken)
+                                        session, root, path, bindingPath, effectiveDataType, xmlns, cancellationToken,
+                                        usePreparedCompilation: true)
                                     .ConfigureAwait(false);
                                 if (bindError is BindingPropertyNotFoundError or BindingTypeMismatchError)
                                 {
-                                    items.Add(Diag("XAML0003", "Error",
+                                    nodeItems.Add(Diag("XAML0003", "Error",
                                         $"Binding path '{bindingPath}' is invalid: {bindError.Message}",
-                                        path, lineInfo, reader.Name.Length, projectId));
+                                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                                 }
                                 else if (symbolError is not null)
                                 {
-                                    items.Add(Diag("XAML0005", "Error",
+                                    nodeItems.Add(Diag("XAML0005", "Error",
                                         $"x:DataType '{effectiveDataType}' could not be resolved: {symbolError.Message}",
-                                        path, lineInfo, reader.Name.Length, projectId));
+                                        path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                                 }
                             }
                         }
@@ -1018,15 +1148,21 @@ public sealed class XamlDocumentService
                             !IsAttachedPropertyName(reader.LocalName, reader.Name) &&
                             !HasPublicMember(elementType, reader.LocalName))
                         {
-                            items.Add(Diag("XAML0002", "Error",
+                            nodeItems.Add(Diag("XAML0002", "Error",
                                 $"Unknown property '{reader.LocalName}' on '{elementType.ToDisplayString()}'.",
-                                path, lineInfo, reader.Name.Length, projectId));
+                                path, root.Text, lineStarts ??= XmlLineStarts(root.Text), lineInfo, reader.Name, projectId));
                         }
                     } while (reader.MoveToNextAttribute());
                     reader.MoveToElement();
                 }
-
-
+                var count = Math.Min(pageLimit - items.Count, nodeItems.Count);
+                items.AddRange(nodeItems.Take(count));
+                if (count < nodeItems.Count)
+                    return (items, true, elementIndex, count, [.. nodeItems], false);
+                elementIndex++;
+                processed = true;
+                if (items.Count == pageLimit)
+                    return (items, true, elementIndex, 0, [], false);
             }
         }
         catch (XmlException)
@@ -1034,7 +1170,7 @@ public sealed class XamlDocumentService
             // ReadDocumentAsync already rejected malformed XML.
         }
 
-        return (items, stoppedEarly);
+        return (items, false, elementIndex, 0, [], startUnit > elementIndex);
     }
 
     internal async Task<INamedTypeSymbol?> ResolveElementTypeAsync(
@@ -1076,7 +1212,7 @@ public sealed class XamlDocumentService
             foreach (var mapping in mappings)
             {
                 var metadataName = $"{mapping.ClrNamespace}.{localName}";
-                var type = compilation.GetTypeByMetadataName(metadataName);
+                var type = ResolveTypeInMapping(compilation, mapping, metadataName);
                 if (type is not null)
                 {
                     return type;
@@ -1085,6 +1221,66 @@ public sealed class XamlDocumentService
         }
 
         return null;
+    }
+
+    private static INamedTypeSymbol? FindClassType(Compilation compilation, string? className)
+    {
+        if (string.IsNullOrWhiteSpace(className)) return null;
+        var candidate = className;
+        while (true)
+        {
+            var type = compilation.GetTypeByMetadataName(candidate);
+            if (type is not null) return type;
+            var separator = candidate.LastIndexOf('.');
+            if (separator < 0) return null;
+            candidate = candidate[..separator] + "+" + candidate[(separator + 1)..];
+        }
+    }
+
+    internal async Task<(INamedTypeSymbol? Type, bool MatchedMapping)> ResolveMappedTypeAsync(
+        IWorkspaceSession session,
+        string token,
+        IReadOnlyList<XamlXmlnsMapping> xmlns,
+        string? projectId,
+        CancellationToken cancellationToken)
+    {
+        var colon = token.IndexOf(':');
+        if (colon < 0 && token.Contains('.', StringComparison.Ordinal))
+        {
+            return (null, false);
+        }
+
+        var prefix = colon < 0 ? "" : token[..colon];
+        var local = colon < 0 ? token : token[(colon + 1)..];
+        if (!xmlns.Any(x => string.Equals(x.Prefix, prefix, StringComparison.Ordinal) && x.ClrNamespace is not null))
+        {
+            return (null, false);
+        }
+        return (await ResolveElementTypeAsync(session, prefix, local, xmlns, projectId, cancellationToken)
+            .ConfigureAwait(false), true);
+    }
+
+    private static INamedTypeSymbol? ResolveTypeInMapping(
+        Compilation compilation, XamlXmlnsMapping mapping, string metadataName)
+    {
+        var assemblyName = mapping.Source switch
+        {
+            XamlXmlnsSource.ClrNamespace => ParseClrNamespace(mapping.XmlNamespace).Assembly,
+            XamlXmlnsSource.XmlnsDefinition => mapping.AssemblyName,
+            _ => null,
+        };
+        if (string.IsNullOrWhiteSpace(assemblyName))
+        {
+            return compilation.GetTypeByMetadataName(metadataName);
+        }
+        if (string.Equals(compilation.Assembly.Name, assemblyName, StringComparison.OrdinalIgnoreCase))
+        {
+            return compilation.Assembly.GetTypeByMetadataName(metadataName);
+        }
+        var matches = compilation.SourceModule.ReferencedAssemblySymbols
+            .Where(assembly => string.Equals(assembly.Name, assemblyName, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        return matches.Length == 1 ? matches[0].GetTypeByMetadataName(metadataName) : null;
     }
 
     private static bool HasPublicMember(ITypeSymbol type, string name)
@@ -1120,55 +1316,50 @@ public sealed class XamlDocumentService
         IsXamlNamespace(namespaceUri) ||
         string.Equals(prefix, "xml", StringComparison.Ordinal);
 
-    private static bool LooksLikeBinding(string value) =>
-        value.StartsWith("{Binding", StringComparison.Ordinal);
-
-    private static string? ExtractBindingPath(string value)
-    {
-        var inner = value.Trim();
-        if (inner.StartsWith("{", StringComparison.Ordinal) && inner.EndsWith("}", StringComparison.Ordinal))
-        {
-            inner = inner[1..^1].Trim();
-        }
-
-        if (inner.StartsWith("Binding", StringComparison.Ordinal))
-        {
-            inner = inner["Binding".Length..].Trim();
-        }
-
-        if (inner.Length == 0)
-        {
-            return null;
-        }
-
-        const string pathEq = "Path=";
-        var pathIdx = inner.IndexOf(pathEq, StringComparison.Ordinal);
-        if (pathIdx >= 0)
-        {
-            var rest = inner[(pathIdx + pathEq.Length)..];
-            var end = rest.IndexOfAny([' ', ',', '}']);
-            return end < 0 ? rest.Trim() : rest[..end].Trim();
-        }
-
-        var tokenEnd = inner.IndexOfAny([' ', ',', '}']);
-        return tokenEnd < 0 ? inner : inner[..tokenEnd].Trim();
-    }
-
     private static string FormatName(string prefix, string local) =>
         string.IsNullOrEmpty(prefix) ? local : $"{prefix}:{local}";
+
+    private static int[] XmlLineStarts(string text)
+    {
+        var starts = new List<int> { 0 };
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\r')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                starts.Add(i + 1);
+            }
+            else if (text[i] == '\n')
+            {
+                starts.Add(i + 1);
+            }
+        }
+        return [.. starts];
+    }
 
     private static DiagnosticItem Diag(
         string id,
         string severity,
         string message,
         string path,
+        string text,
+        int[] lineStarts,
         IXmlLineInfo? lineInfo,
-        int spanLength,
+        string name,
         string projectId)
     {
         int? line = lineInfo is not null && lineInfo.HasLineInfo() ? lineInfo.LineNumber : null;
         int? column = lineInfo is not null && lineInfo.HasLineInfo() ? lineInfo.LinePosition : null;
-        var width = Math.Max(spanLength, 1);
+        var width = Math.Max(name.Length, 1);
+        int? startOffset = null;
+        if (line is > 0 && line <= lineStarts.Length && column is > 0)
+        {
+            var candidate = (long)lineStarts[line.Value - 1] + column.Value - 1;
+            var endOfLine = line.Value < lineStarts.Length ? lineStarts[line.Value] : text.Length;
+            if (candidate + name.Length <= endOfLine && candidate + name.Length <= text.Length &&
+                text.AsSpan((int)candidate, name.Length).SequenceEqual(name.AsSpan()))
+                startOffset = (int)candidate;
+        }
         return new DiagnosticItem(
             id,
             severity,
@@ -1178,7 +1369,9 @@ public sealed class XamlDocumentService
             column,
             line,
             column is int start ? start + width : null,
-            projectId);
+            projectId,
+            Start: startOffset,
+            Length: startOffset is null ? null : name.Length);
     }
 
 
@@ -1362,4 +1555,7 @@ public sealed class XamlDocumentService
         string? ProjectId);
 
     private sealed record XmlnsDefinition(string XmlNamespace, string ClrNamespace, string AssemblyName);
+    private sealed record DiagnosticScanState(XmlnsDefinition[] Definitions, string? DefaultAssembly, DiagnosticItem[] Pending,
+        string? OwnerAssembly = null, string? MatchingAssembly = null, string? ClassProjectId = null,
+        string? ClassIdentity = null, bool ClassAmbiguous = false);
 }

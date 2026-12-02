@@ -1,6 +1,7 @@
 #pragma warning disable MCPEXP001
 
 using System.Text.Json;
+using System.Diagnostics;
 using DotNetMcp.Server;
 using ModelContextProtocol.Extensions.Tasks;
 using ModelContextProtocol.Protocol;
@@ -16,34 +17,42 @@ public class TasksExtensionSeamTests
         var solution = Path.Combine(root, "App.slnx");
         await File.WriteAllTextAsync(solution, "<Solution></Solution>");
 
+        var loader = new FixtureShapeSeamTests.PacedLoader();
         try
         {
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
-                FakeSolutionLoader.ImmediateMultiTfm());
+                loader);
 
             var open = await fx.Client.CallToolAsync(
                 "workspace_open",
                 new Dictionary<string, object?> { ["path"] = solution });
             Assert.True(open.IsError is not true);
 
-            WorkspaceStatusDto? latest = null;
-            for (var i = 0; i < 40; i++)
+            await loader.ReportedZero.Task.WaitAsync(WorkspaceReady.DefaultTimeout);
+            var initial = await fx.Client.CallToolAsync("workspace_status", new Dictionary<string, object?>());
+            Assert.Equal("loading", InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(initial).Phase);
+            loader.ContinueToPartial.TrySetResult();
+            loader.Release.TrySetResult();
+            var clock = Stopwatch.StartNew();
+            while (true)
             {
                 var poll = await fx.Client.CallToolAsync("workspace_status", new Dictionary<string, object?>());
-                latest = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(poll);
+                Assert.True(poll.IsError is not true, InProcessMcpFixture.TextOf(poll));
+                var latest = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(poll);
                 if (latest.Phase == "ready")
-                {
                     break;
-                }
-
+                Assert.True(latest.Phase == "loading",
+                    $"Unexpected workspace phase {latest.Phase}: error={latest.Error}, message={latest.Message}");
+                Assert.True(clock.Elapsed < WorkspaceReady.DefaultTimeout,
+                    $"workspace timed out: {latest.Phase}, {latest.Error}, {latest.Message}");
                 await Task.Delay(50);
             }
-
-            Assert.Equal("ready", latest?.Phase);
         }
         finally
         {
+            loader.ContinueToPartial.TrySetResult();
+            loader.Release.TrySetResult();
             TryDelete(root);
         }
     }
@@ -62,18 +71,7 @@ public class TasksExtensionSeamTests
         var created = raw.TaskCreated!;
         Assert.False(string.IsNullOrWhiteSpace(created.TaskId));
 
-        GetTaskResult? terminal = null;
-        for (var i = 0; i < 40; i++)
-        {
-            await Task.Delay(100);
-            terminal = await fx.Client.GetTaskAsync(created.TaskId);
-            if (terminal is CompletedTaskResult or FailedTaskResult or CancelledTaskResult)
-            {
-                break;
-            }
-        }
-
-        Assert.IsType<CompletedTaskResult>(terminal);
+        Assert.IsType<CompletedTaskResult>(await WaitForTaskAsync(fx, created.TaskId, expectCancellation: false));
     }
 
     [Fact]
@@ -91,35 +89,30 @@ public class TasksExtensionSeamTests
         });
         Assert.True(raw.IsTask);
         var taskId = raw.TaskCreated!.TaskId;
-        await Task.Delay(100);
+        await observation.Started.WaitAsync(WorkspaceReady.DefaultTimeout);
         await fx.Client.CancelTaskAsync(taskId);
 
-        GetTaskResult? terminal = null;
-        for (var i = 0; i < 40; i++)
+        Assert.IsType<CancelledTaskResult>(await WaitForTaskAsync(fx, taskId, expectCancellation: true));
+        await observation.Cancelled.WaitAsync(WorkspaceReady.DefaultTimeout);
+        Assert.True(observation.SawCancelled, "tasks/cancel must cancel the tool CancellationToken");
+    }
+
+    private static async Task<GetTaskResult> WaitForTaskAsync(
+        InProcessMcpFixture fx, string taskId, bool expectCancellation)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
-            await Task.Delay(50);
-            terminal = await fx.Client.GetTaskAsync(taskId);
-            if (terminal is CancelledTaskResult or FailedTaskResult or CompletedTaskResult)
+            var state = await fx.Client.GetTaskAsync(taskId);
+            if (state is CompletedTaskResult or CancelledTaskResult or FailedTaskResult)
             {
-                break;
+                Assert.True(expectCancellation ? state is CancelledTaskResult : state is CompletedTaskResult,
+                    $"Unexpected task terminal state: {state}");
+                return state;
             }
-        }
-
-        Assert.IsType<CancelledTaskResult>(terminal);
-
-        var sawCancelled = false;
-        for (var i = 0; i < 40; i++)
-        {
-            if (observation.SawCancelled)
-            {
-                sawCancelled = true;
-                break;
-            }
-
+            Assert.True(clock.Elapsed < WorkspaceReady.DefaultTimeout, $"Task did not finish: {state}");
             await Task.Delay(50);
         }
-
-        Assert.True(sawCancelled, "tasks/cancel must cancel the tool CancellationToken");
     }
 
     private static string CreateTempDir(string prefix)

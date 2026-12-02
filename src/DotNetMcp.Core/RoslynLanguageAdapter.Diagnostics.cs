@@ -12,29 +12,13 @@ public sealed partial class RoslynLanguageAdapter
 {
     private static readonly ConditionalWeakTable<Compilation, DiagnosticProjection> SmallDiagnosticLists = new();
 
-    public Task<(ProjectDiagnosticsResult? Success, SymbolQueryError? Error)> GetProjectDiagnosticsAsync(
+    public async Task<(ProjectDiagnosticsResult? Success, SymbolQueryError? Error)> GetProjectDiagnosticsAsync(
         IWorkspaceSession session,
         string projectId,
         int? limit = null,
         string? cursor = null,
         TimeSpan? softBudget = null,
-        CancellationToken cancellationToken = default) =>
-        GetProjectDiagnosticsCoreAsync(session, projectId, ClampLimit(limit), cursor, softBudget, cancellationToken);
-
-    internal Task<(ProjectDiagnosticsResult? Success, SymbolQueryError? Error)> GetUnpagedProjectDiagnosticsAsync(
-        IWorkspaceSession session,
-        string projectId,
-        TimeSpan softBudget,
-        CancellationToken cancellationToken) =>
-        GetProjectDiagnosticsCoreAsync(session, projectId, int.MaxValue, cursor: null, softBudget, cancellationToken);
-
-    private async Task<(ProjectDiagnosticsResult? Success, SymbolQueryError? Error)> GetProjectDiagnosticsCoreAsync(
-        IWorkspaceSession session,
-        string projectId,
-        int pageLimit,
-        string? cursor,
-        TimeSpan? softBudget,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         var project = LanguageAdapters.FindProjectById(session.Solution, projectId);
         if (project is null || !OwnsProject(project))
@@ -45,16 +29,16 @@ public sealed partial class RoslynLanguageAdapter
         }
 
         var epoch = session.Epoch;
-        if (!SoftBudgetPage.TryReadOffset(
-                cursor,
-                epoch,
-                "project_diagnostics",
-                projectId,
-                out var offset,
-                out var cursorError))
+        var pageLimit = ClampLimit(limit);
+        const string tool = "project_diagnostics";
+        if (!SoftBudgetPage.TryReadScan(cursor, epoch, tool, projectId, out var stage,
+                out var unitIndex, out var offset, out var child, out var state, out var cursorError))
         {
             return (null, cursorError);
         }
+        if (unitIndex != 0 || child is not null || state is not null ||
+            (cursor is not null && stage is not (1 or 2)))
+            return (null, SoftBudgetPage.PastEnd(tool, "the project diagnostics scan"));
 
         // Structural degraded signals (issues #560 / #566): computed before the
         // compile budget so a budget-hit page still carries them.
@@ -65,33 +49,34 @@ public sealed partial class RoslynLanguageAdapter
         Compilation? compilation;
         using (var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            if (budget <= TimeSpan.Zero)
+            if (stage != 1 && budget <= TimeSpan.Zero)
             {
                 budgetCts.Cancel();
             }
-            else
+            else if (stage != 1)
             {
                 budgetCts.CancelAfter(budget);
             }
 
             try
             {
-                compilation = await session.GetCompilationAsync(project.Id, budgetCts.Token)
+                compilation = await session.GetCompilationAsync(project.Id, stage == 1 ? cancellationToken : budgetCts.Token)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budgetCts.IsCancellationRequested)
             {
                 return (new ProjectDiagnosticsResult(
                     SoftBudgetPage.Finish(
                         Array.Empty<DiagnosticItem>(),
                         moreItems: true,
                         budgetHit: true,
-                        () => MemberPageCursor.Encode(epoch, offset, "project_diagnostics", projectId),
+                        () => ScanPageCursor.Encode(epoch, tool, projectId, 1, 0, offset),
                         "project_diagnostics",
                         "Project has no error or warning diagnostics."),
                     MissingMetadataDiagnosticCount: 0,
                     UnmaterializedProjectReferences: unmaterializedReferences,
-                    UnresolvedAnalyzerReferences: unresolvedAnalyzers), null);
+                    UnresolvedAnalyzerReferences: unresolvedAnalyzers,
+                    CompilationPending: true), null);
             }
             catch (InvalidOperationException ex)
             {
@@ -108,25 +93,19 @@ public sealed partial class RoslynLanguageAdapter
                 "Retry project_diagnostics; if it keeps failing, call workspace_list_projects and confirm the projectId."));
         }
 
-        var diagnostics = ReadCompilerDiagnostics(compilation, project.Id, cancellationToken);
-        var (page, pageError) = SoftBudgetPage.Page(
-            diagnostics.Items,
-            epoch,
-            budgetHit: false,
-            cursor,
-            pageLimit,
-            "project_diagnostics",
-            projectId,
-            "Project has no error or warning diagnostics.",
-            "Diagnostics page complete.",
-            "the diagnostics list");
-        return page is null
-            ? (null, pageError)
-            : (new ProjectDiagnosticsResult(
-                page,
-                diagnostics.MissingMetadataCount,
-                unmaterializedReferences,
-                unresolvedAnalyzers), null);
+        var projection = ReadCompilerDiagnostics(compilation, project.Id, cancellationToken);
+        var diagnostics = projection.Items;
+
+        if (offset > diagnostics.Count)
+            return (null, SoftBudgetPage.PastEnd(tool, "the diagnostics list"));
+        var slice = diagnostics.Skip(offset).Take(pageLimit).ToList();
+        var next = offset + slice.Count;
+        var page = SoftBudgetPage.Finish(slice, next < diagnostics.Count, false,
+            () => ScanPageCursor.Encode(epoch, tool, projectId, 2, 0, next), tool,
+            diagnostics.Count == 0 ? "Project has no error or warning diagnostics." : "Diagnostics page complete.");
+        return (new ProjectDiagnosticsResult(
+            page, projection.MissingMetadataCount,
+            unmaterializedReferences, unresolvedAnalyzers), null);
     }
 
     private static DiagnosticProjection ReadCompilerDiagnostics(
@@ -193,7 +172,9 @@ public sealed partial class RoslynLanguageAdapter
             Column: column,
             EndLine: endLine,
             EndColumn: endColumn,
-            ProjectId: projectId);
+            ProjectId: projectId,
+            Start: location.IsInSource ? location.SourceSpan.Start : null,
+            Length: location.IsInSource ? location.SourceSpan.Length : null);
     }
 
 }

@@ -9,6 +9,113 @@ namespace DotNetMcp.Tests;
 public class DynamicInvocationQueryServiceTests
 {
     [Fact]
+    public async Task resumed_scan_obeys_compile_budget_after_lru_eviction()
+    {
+        using var workspace = CreateDynamicWorkspace();
+        var project = workspace.CurrentSolution.Projects.Single();
+        var other = workspace.AddProject("Other", LanguageNames.CSharp);
+        using var session = new BlockingCompilationSession(workspace.CurrentSolution);
+        var service = new DynamicInvocationQueryService();
+        var projectId = project.Id.Id.ToString("D");
+        var (initial, initialError) = await service.ListAsync(session, projectId, limit: 1,
+            softBudget: TimeSpan.Zero);
+        Assert.Null(initialError);
+        await session.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        session.Release.SetResult();
+        var (first, firstError) = await service.ListAsync(session, projectId, limit: 1,
+            cursor: initial!.NextCursor, softBudget: TimeSpan.Zero);
+        Assert.Null(firstError);
+        Assert.Single(first!.Items);
+        Assert.NotNull(first.NextCursor);
+        await session.GetCompilationAsync(other.Id);
+        session.ResetBlock();
+        try
+        {
+            var (pending, error) = await service.ListAsync(session, projectId, limit: 1,
+                cursor: first.NextCursor, softBudget: TimeSpan.FromMilliseconds(5)).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Null(error);
+            Assert.Empty(pending!.Items);
+            Assert.True(pending.Truncated);
+            Assert.NotNull(pending.NextCursor);
+            Assert.NotEqual(first.NextCursor, pending.NextCursor);
+            await session.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var continuation = service.ListAsync(session, projectId, limit: 1,
+                cursor: pending.NextCursor, softBudget: TimeSpan.Zero);
+            Assert.False(continuation.IsCompleted);
+            session.Release.SetResult();
+            var (last, lastError) = await continuation.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(lastError);
+            Assert.Single(last!.Items);
+            Assert.NotEqual(first.Items[0].Kind, last.Items[0].Kind);
+        }
+        finally
+        {
+            session.Release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task compile_budget_yields_once_then_resumes_the_shared_inflight_compilation()
+    {
+        using var workspace = CreateDynamicWorkspace();
+        using var session = new BlockingCompilationSession(workspace.CurrentSolution);
+        var service = new DynamicInvocationQueryService();
+        var projectId = ProjectIdOf(workspace);
+        var (first, firstError) = await service.ListAsync(session, projectId, softBudget: TimeSpan.FromMilliseconds(5));
+        Assert.Null(firstError);
+        Assert.Empty(first!.Items);
+        Assert.True(first.Truncated);
+        Assert.NotNull(first.NextCursor);
+        await session.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var continued = service.ListAsync(session, projectId, cursor: first.NextCursor,
+            softBudget: TimeSpan.FromMilliseconds(5));
+        Assert.False(continued.IsCompleted);
+        Assert.Equal(1, session.FactoryCalls);
+        session.Release.SetResult();
+        var (second, secondError) = await continued.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(secondError);
+        Assert.Contains(second!.Items, i => i.Kind == "Invocation");
+        Assert.Equal(1, session.FactoryCalls);
+    }
+
+    [Fact]
+    public async Task repeated_zero_budget_advances_across_empty_documents_and_exact_dynamic_sites()
+    {
+        using var workspace = CreateDynamicWorkspace();
+        var project = workspace.CurrentSolution.Projects.Single();
+        var original = project.Documents.Single();
+        var text = (await original.GetTextAsync()).ToString();
+        var solution = workspace.CurrentSolution.RemoveDocument(original.Id)
+            .AddDocument(DocumentId.CreateNewId(project.Id), "Empty.cs", SourceText.From(""), filePath: @"C:\fake\Empty.cs")
+            .AddDocument(DocumentId.CreateNewId(project.Id), "NoHit.cs", SourceText.From("class NoHit { }"), filePath: @"C:\fake\NoHit.cs")
+            .AddDocument(original.Id, "Host.cs", SourceText.From(text), filePath: @"C:\fake\Host.cs");
+        Assert.True(workspace.TryApplyChanges(solution));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var service = new DynamicInvocationQueryService();
+        var items = new List<DynamicInvocationItem>();
+        var cursors = new HashSet<string>();
+        string? cursor = null;
+        for (var i = 0; i < 10; i++)
+        {
+            var (page, error) = await service.ListAsync(session, project.Id.Id.ToString("D"),
+                limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(error);
+            items.AddRange(page!.Items);
+            cursor = page.NextCursor;
+            if (!page.Truncated) break;
+            Assert.NotNull(cursor);
+            Assert.True(cursors.Add(cursor), "The scanner repeated a cursor without progress.");
+        }
+        Assert.Null(cursor);
+        var invokeStart = text.IndexOf("d.Foo(1, \"x\")", StringComparison.Ordinal);
+        Assert.True(invokeStart >= 0);
+        Assert.Equal(
+            new[] { ("Invocation", (string?)@"C:\fake\Host.cs", (int?)invokeStart, (int?)"d.Foo(1, \"x\")".Length),
+                    ("Member", (string?)@"C:\fake\Host.cs", (int?)invokeStart, (int?)"d.Foo".Length) },
+            items.Select(i => (i.Kind, i.FilePath, i.Start, i.Length)));
+    }
+
+    [Fact]
     public async Task list_async_returns_page_of_dynamic_invocation_items()
     {
         using var workspace = CreateDynamicWorkspace();
@@ -84,17 +191,27 @@ public class DynamicInvocationQueryServiceTests
         Assert.DoesNotContain("no dynamic invocation", page.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("complete", page.Message, StringComparison.OrdinalIgnoreCase);
 
-        var (continued, continueError) = await service.ListAsync(
-            session,
-            projectId,
-            cursor: page.NextCursor,
-            softBudget: TimeSpan.FromSeconds(30));
-
-        Assert.Null(continueError);
-        Assert.NotNull(continued);
-        Assert.NotEmpty(continued!.Items);
-        Assert.Contains(continued.Items, i => i.Kind == "Invocation");
-        Assert.DoesNotContain("no dynamic invocation", continued.Message, StringComparison.OrdinalIgnoreCase);
+        var all = new List<DynamicInvocationItem>();
+        var cursor = page.NextCursor;
+        for (var i = 0; i < 10 && cursor is not null; i++)
+        {
+            var (continued, continueError) = await service.ListAsync(
+                session, projectId, cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(continueError);
+            Assert.NotNull(continued);
+            all.AddRange(continued!.Items);
+            cursor = continued.NextCursor;
+            if (continued.Truncated) Assert.NotNull(cursor);
+            Assert.DoesNotContain("no dynamic invocation", continued.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        Assert.Null(cursor);
+        var text = (await workspace.CurrentSolution.Projects.Single().Documents.Single().GetTextAsync()).ToString();
+        var start = text.IndexOf("d.Foo(1, \"x\")", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        Assert.Equal(
+            new[] { ("Invocation", (int?)start, (int?)"d.Foo(1, \"x\")".Length),
+                    ("Member", (int?)start, (int?)"d.Foo".Length) },
+            all.Select(item => (item.Kind, item.Start, item.Length)));
     }
 
     private static string ProjectIdOf(AdhocWorkspace workspace) =>
@@ -194,5 +311,37 @@ public class DynamicInvocationQueryServiceTests
         public void Dispose()
         {
         }
+    }
+
+    private sealed class BlockingCompilationSession(Solution solution) : IWorkspaceSession
+    {
+        private readonly CompilationLru _cache = new(1);
+        public TaskCompletionSource Started { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int FactoryCalls { get; private set; }
+        public long Epoch => 1;
+        public Solution Solution { get; } = solution;
+        public FSharpWorkspaceSnapshot FSharpSnapshot { get; } = new(1, []);
+
+        public void ResetBlock()
+        {
+            Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public Task<Compilation> GetCompilationAsync(ProjectId projectId, CancellationToken cancellationToken = default) =>
+            _cache.GetOrAddAsync(Solution.GetProject(projectId)!, async (project, ct) =>
+            {
+                FactoryCalls++;
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+                return (await project.GetCompilationAsync(ct))!;
+            }, cancellationToken);
+
+        public Task<Compilation> GetCompilationWithoutGeneratedTreesAsync(ProjectId projectId,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<DriverRunSnapshot> GetGeneratorRunResultAsync(ProjectId projectId,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public void Dispose() { }
     }
 }

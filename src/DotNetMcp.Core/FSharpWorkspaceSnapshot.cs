@@ -6,15 +6,21 @@ namespace DotNetMcp.Core;
 /// </summary>
 public sealed class FSharpWorkspaceSnapshot
 {
-    public FSharpWorkspaceSnapshot(long epoch, IReadOnlyList<FSharpProjectSnapshot> projects)
+    public FSharpWorkspaceSnapshot(
+        long epoch,
+        IReadOnlyList<FSharpProjectSnapshot> projects,
+        IReadOnlyList<FSharpProjectOutput>? projectOutputs = null)
     {
         Epoch = epoch;
         Projects = projects;
+        ProjectOutputs = projectOutputs ?? [];
     }
 
     public long Epoch { get; }
 
     public IReadOnlyList<FSharpProjectSnapshot> Projects { get; }
+
+    public IReadOnlyList<FSharpProjectOutput> ProjectOutputs { get; }
 
     public FSharpProjectSnapshot? FindProject(string projectId) =>
         Projects.FirstOrDefault(p =>
@@ -72,6 +78,8 @@ public sealed class FSharpProjectSnapshot
 public sealed record FSharpDependentProject(string ProjectId, string Name, string Language);
 
 public sealed record FSharpProjectReference(string ProjectId, string OutputFile);
+
+public sealed record FSharpProjectOutput(string ProjectId, IReadOnlyList<string> Paths);
 
 public sealed class FSharpDocumentSnapshot
 {

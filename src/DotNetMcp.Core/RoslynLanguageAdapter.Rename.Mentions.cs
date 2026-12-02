@@ -219,7 +219,7 @@ public sealed partial class RoslynLanguageAdapter
         // a syntax root + walk on documents that merely contain the text inside
         // a longer word. VB identifiers are case-insensitive.
         var attributeHit = spellings.Count > 0 &&
-            spellings.Any(s => ContainsBounded(source, s.Text, spellingComparison));
+            spellings.Any(s => ContainsAttributeSpelling(source, s.Text, spellingComparison));
         if (hits.Count == 0 && !attributeHit)
         {
             return;
@@ -389,6 +389,22 @@ public sealed partial class RoslynLanguageAdapter
 
     private static bool ContainsBounded(string text, string needle) =>
         ContainsBounded(text, needle, StringComparison.Ordinal);
+
+    private static bool ContainsAttributeSpelling(string text, string needle, StringComparison comparison)
+    {
+        for (var at = text.IndexOf(needle, comparison);
+             at >= 0;
+             at = text.IndexOf(needle, at + 1, comparison))
+        {
+            var end = at + needle.Length;
+            if ((at == 0 || !IsNameChar(text[at - 1])) &&
+                (end == text.Length || !IsNameChar(text[end])))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private static bool ContainsBounded(string text, string needle, StringComparison comparison)
     {

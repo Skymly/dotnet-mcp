@@ -28,7 +28,7 @@ public sealed class SymbolRefactoringTools
     [McpServerTool(Name = "symbol_list_refactorings", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description(
         "List built-in Code Refactorings from Microsoft.CodeAnalysis C# / VB Features at a handwritten SymbolHandle identifier. " +
         "Does not include refactorings from project analyzer assemblies. " +
-        "Returns Epoch. Each refactoringIndex is valid only for that Epoch; if the workspace Epoch advances, symbol_preview_refactoring fails with RefactoringListEpochMismatch instead of selecting another action. " +
+        "Returns Epoch and an actionId for each refactoringIndex. Pass both values from the same row to preview; stale selections fail with RefactoringListEpochMismatch. " +
         "Zero refactorings is success with an empty list and means no built-in refactoring, not that project analyzers have none. " +
         "F# handles return RefactoringLanguageNotSupported. " +
         "SourceGenerator Origin is refused. Does not write disk.")]
@@ -60,6 +60,7 @@ public sealed class SymbolRefactoringTools
             Items = success!.Items.Select(i => new CodeRefactoringItemDto
             {
                 RefactoringIndex = i.RefactoringIndex,
+                ActionId = i.ActionId,
                 Title = i.Title,
                 EquivalenceKey = i.EquivalenceKey
             }).ToArray()
@@ -68,7 +69,7 @@ public sealed class SymbolRefactoringTools
 
     [McpServerTool(Name = "symbol_preview_refactoring", ReadOnly = true, Destructive = false, Idempotent = false, OpenWorld = false), Description(
         "Preview applying one Code Refactoring as a Workspace Edit. " +
-        "refactoringIndex must come from symbol_list_refactorings for this handle on the current Epoch. " +
+        "refactoringIndex and actionId must come from the same symbol_list_refactorings row for this handle on the current Epoch. " +
         "If that Epoch has advanced, fails with RefactoringListEpochMismatch and does not select another action. " +
         "Returns previewId bound to the current Epoch + TTL. Does not write disk. " +
         "Generated documents are never written; the preview is refused only when the action would change generated documents and no handwritten document. " +
@@ -79,6 +80,8 @@ public sealed class SymbolRefactoringTools
         string handle,
         [Description("refactoringIndex from symbol_list_refactorings on this Epoch. Stale indexes fail with RefactoringListEpochMismatch.")]
         int refactoringIndex,
+        [Description("actionId from the same symbol_list_refactorings row as refactoringIndex.")]
+        string actionId,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -90,7 +93,7 @@ public sealed class SymbolRefactoringTools
         }
 
         var (draft, error) = await _refactorings
-            .BuildPreviewAsync(session!, handle, refactoringIndex, cancellationToken)
+            .BuildPreviewAsync(session!, handle, refactoringIndex, actionId, cancellationToken)
             .ConfigureAwait(false);
         if (error is not null)
         {
@@ -100,7 +103,7 @@ public sealed class SymbolRefactoringTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.RefactoringPreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles));
+            draft.InvalidatedHandles), session!.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -136,7 +139,7 @@ public sealed class SymbolRefactoringTools
             return Task.FromResult(notReady!);
         }
 
-        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RefactoringPreview);
+        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RefactoringPreview, cancellationToken);
         if (applied.Error is not null)
         {
             return Task.FromResult(McpToolEnvelope.ErrorResult(applied.Error));

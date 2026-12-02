@@ -165,6 +165,35 @@ public class RenameUnverifiedMentionSeamTests
     }
 
     [Fact]
+    public async Task qualified_other_attribute_is_reported_without_longer_name_false_positives()
+    {
+        using var workspace = CreateCSharpWorkspace();
+        var project = Assert.Single(workspace.CurrentSolution.Projects);
+        var solution = workspace.CurrentSolution.AddDocument(
+            DocumentId.CreateNewId(project.Id),
+            "QualifiedUse.cs",
+            SourceText.From("""
+                namespace OtherNs { public class HubSenderAttribute : System.Attribute { } }
+                [OtherNs.HubSend]
+                public class Elsewhere { }
+                [OtherNs.HubSender]
+                public class Longer { }
+                """),
+            filePath: @"C:\fake-mentions\QualifiedUse.cs");
+        Assert.True(workspace.TryApplyChanges(solution));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var adapter = Adapter();
+        var handle = await ResolveAsync(adapter, session, "Ns.HubSendAttribute");
+        var (draft, error) = await adapter.BuildRenamePreviewAsync(session, handle, "HubPublishAttribute");
+        Assert.Null(error);
+        var mention = SingleOfKind(draft!, UnverifiedMentionKind.UnboundAttribute, "QualifiedUse.cs");
+        Assert.Equal("HubSend", mention.Text);
+        Assert.Contains("OtherNs.HubSendAttribute", mention.Reason, StringComparison.Ordinal);
+        Assert.DoesNotContain(draft!.Documents,
+            document => document.Path.EndsWith("QualifiedUse.cs", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task doc_mentions_are_only_reported_with_include_doc_mentions()
     {
         using var workspace = CreateCSharpWorkspace();
@@ -257,6 +286,38 @@ public class RenameUnverifiedMentionSeamTests
         Assert.EndsWith("Uses.vb", literal.Path, StringComparison.OrdinalIgnoreCase);
         var attr = Assert.Single(mentions, m => m.Kind == UnverifiedMentionKind.UnboundAttribute);
         Assert.Equal("HubSend", attr.Text);
+    }
+
+    [Fact]
+    public async Task vb_qualified_other_attribute_is_reported_without_longer_name_false_positives()
+    {
+        using var workspace = CreateVbWorkspace(("Other.vb", """
+            Namespace OtherNs
+                Public Class HubSendAttribute
+                    Inherits System.Attribute
+                End Class
+                Public Class HubSenderAttribute
+                    Inherits System.Attribute
+                End Class
+            End Namespace
+            """), ("Qualified.vb", """
+            <otherns.hubsend>
+            Public Class Elsewhere
+            End Class
+            <otherns.hubsender>
+            Public Class Longer
+            End Class
+            """));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var adapter = Adapter();
+        var handle = await ResolveAsync(adapter, session, "Ns.HubSendAttribute");
+        var (draft, error) = await adapter.BuildRenamePreviewAsync(session, handle, "HubPublishAttribute");
+        Assert.Null(error);
+        var mention = SingleOfKind(draft!, UnverifiedMentionKind.UnboundAttribute, "Qualified.vb");
+        Assert.Equal("hubsend", mention.Text);
+        Assert.Contains("OtherNs.HubSendAttribute", mention.Reason, StringComparison.Ordinal);
+        Assert.DoesNotContain(draft!.Documents,
+            document => document.Path.EndsWith("Qualified.vb", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

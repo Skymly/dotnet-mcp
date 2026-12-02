@@ -100,8 +100,22 @@ internal static class FixturePaths
 {
     public static string Root { get; } = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "fixtures"));
 
-    public static string SampleSlnx => Path.Combine(Root, "SampleFilter", "Sample.slnx");
-    public static string MixedWithFsSlnx => Path.Combine(Root, "MixedCsharpVb", "MixedWithFs.slnx");
+    internal static void CopySource(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+        }
+        foreach (var dir in Directory.EnumerateDirectories(source))
+        {
+            var name = Path.GetFileName(dir);
+            if (name is not ("bin" or "obj"))
+            {
+                CopySource(dir, Path.Combine(destination, name));
+            }
+        }
+    }
 }
 
 internal static class BudgetClass
@@ -145,6 +159,7 @@ internal sealed record ToolObservation
         var observation = new ToolObservation
         {
             IsError = result.IsError is true,
+            Error = result.IsError is true ? "MCP tools/call returned isError=true." : null,
             Payload = payload,
             PayloadBytes = System.Text.Encoding.UTF8.GetByteCount(payload),
         };
@@ -153,6 +168,10 @@ internal sealed record ToolObservation
         {
             using var doc = JsonDocument.Parse(payload);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return observation;
+            }
             return observation with
             {
                 ResultCount = CountResults(root),
@@ -161,8 +180,7 @@ internal sealed record ToolObservation
                     cursor.ValueKind == JsonValueKind.String &&
                     !string.IsNullOrWhiteSpace(cursor.GetString()),
                 Error = root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
-                    ? error.GetString()
-                    : null,
+                    && !string.IsNullOrWhiteSpace(error.GetString()) ? error.GetString() : observation.Error,
                 Handle = root.TryGetProperty("handle", out var handle) && handle.ValueKind == JsonValueKind.String
                     ? handle.GetString()
                     : null,
@@ -176,7 +194,7 @@ internal sealed record ToolObservation
 
     private static int CountResults(JsonElement root)
     {
-        foreach (var name in new[] { "items", "projects", "locations", "documents" })
+        foreach (var name in new[] { "items", "projects", "generators", "locations", "documents", "declarations", "drifted", "writtenPaths" })
         {
             if (root.TryGetProperty(name, out var array) && array.ValueKind == JsonValueKind.Array)
             {
@@ -214,6 +232,39 @@ internal sealed class WorkspaceCase
 
 internal static class WorkspacePrep
 {
+    internal static async Task RestoreFixtureAsync(string path, TimeSpan timeout)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            // Use the benchmark checkout's global.json, not the temporary fixture's ancestors.
+            WorkingDirectory = AppContext.BaseDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var key in new[] { "MSBUILD_EXE_PATH", "MSBuildSDKsPath", "MSBuildExtensionsPath" })
+            start.Environment.Remove(key);
+        start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        start.ArgumentList.Add("restore");
+        // Keep the solution and its ProjectReferences on the same physical path during restore.
+        start.ArgumentList.Add(PathPolicy.Normalize(path));
+        start.ArgumentList.Add("-maxcpucount:1");
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to launch dotnet restore.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await Task.WhenAll(process.WaitForExitAsync(), stdout, stderr).WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw new TimeoutException($"Fixture restore did not finish and close output within {timeout}: {path}", ex);
+        }
+        var output = (await stdout.ConfigureAwait(false)) + (await stderr.ConfigureAwait(false));
+        if (process.ExitCode != 0) throw new InvalidOperationException($"Fixture restore failed ({process.ExitCode}): {output}");
+    }
+
     public static int CleanBinObj(string root)
     {
         if (!Directory.Exists(root))
@@ -294,5 +345,4 @@ internal static class WorkspacePrep
         return (openWatch.Elapsed.TotalMilliseconds, last, readyWatch.Elapsed.TotalMilliseconds);
     }
 }
-
 

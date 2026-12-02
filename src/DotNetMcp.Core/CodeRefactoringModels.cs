@@ -2,6 +2,7 @@ namespace DotNetMcp.Core;
 
 public sealed record CodeRefactoringItem(
     int RefactoringIndex,
+    string ActionId,
     string Title,
     string? EquivalenceKey);
 

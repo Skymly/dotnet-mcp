@@ -102,7 +102,19 @@ public class WorkspaceSessionCompilationSeamTests
 
         var generatedDocs = (await project.GetSourceGeneratedDocumentsAsync()).ToArray();
         Assert.NotEmpty(generatedDocs);
-        Assert.True(full.SyntaxTrees.Count() >= stripped.SyntaxTrees.Count());
+        var generated = (await Task.WhenAll(generatedDocs.Select(doc => doc.GetSyntaxTreeAsync())))
+            .Select(tree => Assert.IsAssignableFrom<SyntaxTree>(tree)).ToHashSet<SyntaxTree>(ReferenceEqualityComparer.Instance);
+        var handwritten = (await Task.WhenAll(project.Documents.Select(doc => doc.GetSyntaxTreeAsync())))
+            .Select(tree => Assert.IsAssignableFrom<SyntaxTree>(tree)).ToHashSet<SyntaxTree>(ReferenceEqualityComparer.Instance);
+        Assert.NotEmpty(handwritten);
+        var fullTrees = full.SyntaxTrees.ToHashSet<SyntaxTree>(ReferenceEqualityComparer.Instance);
+        Assert.True(generated.IsSubsetOf(fullTrees));
+        Assert.True(handwritten.IsSubsetOf(fullTrees));
+        Assert.Equal(generated.Count + handwritten.Count, fullTrees.Count);
+        Assert.True(handwritten.SetEquals(stripped.SyntaxTrees));
+        Assert.False(handwritten.SetEquals(full.SyntaxTrees));
+        var wrongTreeRemoved = full.RemoveSyntaxTrees(handwritten.First());
+        Assert.False(handwritten.SetEquals(wrongTreeRemoved.SyntaxTrees));
     }
 
     [Fact]

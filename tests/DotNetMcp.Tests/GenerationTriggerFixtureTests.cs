@@ -1,4 +1,6 @@
+using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
@@ -9,8 +11,12 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class GenerationTriggerFixtureTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public GenerationTriggerFixtureTests(ITestOutputHelper output) => _output = output;
+
     private static string ProjectPath => Path.Combine(
-        MsBuildWorkspaceIntegrationTests.FixturesRoot, "GenerationTriggers", "GenerationTriggers.csproj");
+        MsBuildWorkspaceIntegrationTests.IsolatedFixtureRoot("GenerationTriggers"), "GenerationTriggers.csproj");
 
     [Fact]
     public async Task toolkit_observable_property_field_and_partial_triggers()
@@ -91,6 +97,23 @@ public class GenerationTriggerFixtureTests
     }
 
     [Fact]
+    public async Task stj_multiple_types_point_to_their_own_jsonserializable_attributes()
+    {
+        await using var fx = await OpenAsync();
+        var body = await AttributionAsync(fx, "TriggerApp.MultipleJsonContext");
+        var alpha = AssertTrigger(body.Members, "TriggerApp.MultipleJsonContext.Alpha");
+        var beta = AssertTrigger(body.Members, "TriggerApp.MultipleJsonContext.BetaInfo");
+        _output.WriteLine($"Alpha {alpha.Path} start={alpha.Start} length={alpha.Length}");
+        _output.WriteLine($"Beta {beta.Path} start={beta.Start} length={beta.Length}");
+        Assert.Equal(("Attribute", "Exact", "JsonSerializable"), (alpha.Kind, alpha.Confidence, alpha.Detail));
+        Assert.Equal(("Attribute", "Exact", "JsonSerializable"), (beta.Kind, beta.Confidence, beta.Detail));
+        Assert.Equal("JsonSerializable(typeof(Alpha))", SpanOf(alpha));
+        Assert.Equal("JsonSerializable(typeof(Beta), TypeInfoPropertyName = \"BetaInfo\")", SpanOf(beta));
+        Assert.NotEqual(alpha.Start, beta.Start);
+        Assert.Equal(alpha.Path, beta.Path);
+    }
+
+    [Fact]
     public async Task handwritten_and_definition_side_symbols_report_empty_triggers()
     {
         await using var fx = await OpenAsync();
@@ -151,7 +174,10 @@ public class GenerationTriggerFixtureTests
     {
         Assert.True(File.Exists(ProjectPath), ProjectPath);
         var root = Path.GetDirectoryName(ProjectPath)!;
-        var fx = new InProcessMcpFixture(TrustedRoots.Create([root]));
+        // The fixture loads real SDK and Toolkit generators. Its assertions cover attribution.
+        // Separate resolve tests exercise the interactive deadline.
+        var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+            softBudgetOptions: new SoftBudgetOptions { SingleProjectCompile = WorkspaceReady.MsBuildTimeout });
         var open = await fx.Client.CallToolAsync(
             "workspace_open", new Dictionary<string, object?> { ["path"] = ProjectPath });
         Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));

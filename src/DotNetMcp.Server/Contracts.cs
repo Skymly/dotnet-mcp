@@ -67,6 +67,7 @@ public static class PolicyErrorCodes
     public const string SourceEncodingRefused = "SourceEncodingRefused";
     public const string RenameApplyFailed = "RenameApplyFailed";
     public const string WorkspaceEditApplyFailed = "WorkspaceEditApplyFailed";
+    public const string WorkspaceEditRollbackIncomplete = "WorkspaceEditRollbackIncomplete";
     public const string DiagnosticNotFound = "DiagnosticNotFound";
     public const string DiagnosticAmbiguous = "DiagnosticAmbiguous";
     public const string FixLanguageNotSupported = "FixLanguageNotSupported";
@@ -123,6 +124,7 @@ public sealed record PolicyErrorDto
     public required string Error { get; init; }
     public required string Message { get; init; }
     public required string SuggestedAction { get; init; }
+    public IReadOnlyList<string>? AffectedPaths { get; init; }
     public IReadOnlyList<SymbolResolveResultDto>? Candidates { get; init; }
     public IReadOnlyList<string>? IncompleteProjectIds { get; init; }
 }
@@ -321,6 +323,8 @@ public sealed record DiagnosticItemDto
     public required string ProjectId { get; init; }
     public string? Error { get; init; }
     public string? SuggestedAction { get; init; }
+    public int? Start { get; init; }
+    public int? Length { get; init; }
 }
 
 public sealed record ProjectDiagnosticsResultDto
@@ -593,6 +597,7 @@ public sealed record SymbolApplyRenameResultDto
 public sealed record DiagnosticFixItemDto
 {
     public required int FixIndex { get; init; }
+    public required string ActionId { get; init; }
     public required string Title { get; init; }
     public string? EquivalenceKey { get; init; }
 }
@@ -648,6 +653,7 @@ public sealed record DiagnosticsApplyFixResultDto
 public sealed record CodeRefactoringItemDto
 {
     public required int RefactoringIndex { get; init; }
+    public required string ActionId { get; init; }
     public required string Title { get; init; }
     public string? EquivalenceKey { get; init; }
 }
@@ -678,4 +684,3 @@ public sealed record SymbolApplyRefactoringResultDto
     public required IReadOnlyList<string> WrittenPaths { get; init; }
     public required IReadOnlyList<string> InvalidatedHandles { get; init; }
 }
-

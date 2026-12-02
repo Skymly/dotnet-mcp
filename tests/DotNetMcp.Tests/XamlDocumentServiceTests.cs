@@ -19,6 +19,127 @@ public class XamlDocumentServiceTests
     }
 
     [Fact]
+    public async Task diagnostics_reports_capacity_error_instead_of_issuing_unusable_cursor()
+    {
+        const string axaml = """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="SampleApp.MainWindow">
+                <UnknownControl />
+            </Window>
+            """;
+        using var workspace = AvaloniaWorkspace(axaml);
+        var project = workspace.CurrentSolution.Projects.Single();
+        var source = $$"""
+            [assembly: XmlnsDefinition("urn:{{new string('a', 5000)}}", "SampleApp")]
+            [System.AttributeUsage(System.AttributeTargets.Assembly, AllowMultiple = true)]
+            public sealed class XmlnsDefinitionAttribute : System.Attribute
+            {
+                public XmlnsDefinitionAttribute(string xml, string clr) { }
+            }
+            """;
+        var solution = workspace.CurrentSolution.AddDocument(DocumentId.CreateNewId(project.Id),
+            "Mappings.cs", SourceText.From(source), filePath: @"C:\fake-xaml-unit\Mappings.cs");
+        Assert.True(workspace.TryApplyChanges(solution));
+        using var session = new FakeSession(workspace);
+        var roslyn = new RoslynLanguageAdapter(new GeneratorQueryService());
+        var codec = new ScanCursorCodec(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), maxBytes: 9000);
+        var service = new XamlDocumentService(new LanguageAdapters([roslyn]), roslyn, null, codec);
+        var (first, firstXamlError, firstSymbolError) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, softBudget: TimeSpan.Zero);
+        Assert.Null(firstXamlError);
+        Assert.Null(firstSymbolError);
+        Assert.NotNull(first!.NextCursor);
+        var (success, xamlError, symbolError) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, cursor: first.NextCursor, softBudget: TimeSpan.Zero);
+        Assert.Null(success);
+        Assert.Null(xamlError);
+        var capacity = Assert.IsType<SoftBudgetExceededError>(symbolError);
+        Assert.Equal(SymbolQueryErrorCodes.SoftBudgetExceeded, capacity.Code);
+        Assert.Contains("capacity", capacity.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("split", capacity.SuggestedAction, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("xaml_resolve_binding", capacity.SuggestedAction, StringComparison.Ordinal);
+        Assert.DoesNotContain("retry", capacity.SuggestedAction, StringComparison.OrdinalIgnoreCase);
+
+        var (complete, completeXamlError, completeSymbolError) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 100, softBudget: TimeSpan.FromSeconds(30));
+        Assert.Null(completeXamlError);
+        Assert.Null(completeSymbolError);
+        Assert.False(complete!.Truncated);
+        Assert.Null(complete.NextCursor);
+        Assert.Equal("XAML0001", Assert.Single(complete.Items).Id);
+    }
+
+    [Fact]
+    public async Task diagnostics_large_namespace_state_is_compact_and_replayable()
+    {
+        const string axaml = """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="SampleApp.MainWindow">
+                <UnknownControl />
+            </Window>
+            """;
+        using var workspace = AvaloniaWorkspace(axaml);
+        var project = workspace.CurrentSolution.Projects.Single();
+        var attributes = string.Join("\n", Enumerable.Range(0, 120)
+            .Select(i => $"[assembly: XmlnsDefinition(\"urn:test:{i:D3}\", \"Test.Namespace{i:D3}\")]"));
+        var source = attributes + """
+
+            [System.AttributeUsage(System.AttributeTargets.Assembly, AllowMultiple = true)]
+            public sealed class XmlnsDefinitionAttribute : System.Attribute
+            {
+                public XmlnsDefinitionAttribute(string xml, string clr) { }
+            }
+            """;
+        var solution = workspace.CurrentSolution.AddDocument(DocumentId.CreateNewId(project.Id),
+            "Mappings.cs", SourceText.From(source), filePath: @"C:\fake-xaml-unit\Mappings.cs");
+        Assert.True(workspace.TryApplyChanges(solution));
+        using var session = new FakeSession(workspace);
+        var service = Service();
+        var (first, firstXamlError, firstSymbolError) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, softBudget: TimeSpan.Zero);
+        Assert.Null(firstXamlError);
+        Assert.Null(firstSymbolError);
+        var (prepared, preparedXamlError, preparedSymbolError) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, cursor: first!.NextCursor, softBudget: TimeSpan.Zero);
+        Assert.Null(preparedXamlError);
+        Assert.Null(preparedSymbolError);
+        var cursor = Assert.IsType<string>(prepared!.NextCursor);
+        Assert.True(cursor.Length < 1000);
+        Assert.True(ScanPageCursor.TryDecode(cursor, out _, out _, out _, out _, out _, out _, out _,
+            out var state, out _));
+        Assert.True(state!.Length > 4096);
+        var (a, ax, asym) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+        var (b, bx, bsym) = await service.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+        Assert.Null(ax);
+        Assert.Null(asym);
+        Assert.Null(bx);
+        Assert.Null(bsym);
+        Assert.Equal(a!.Items, b!.Items);
+        Assert.True(a.Truncated);
+        var all = new List<DiagnosticItem>();
+        cursor = a.NextCursor!;
+        for (var i = 0; i < 10; i++)
+        {
+            var (page, xamlError, symbolError) = await service.GetDiagnosticsAsync(
+                session, AxamlPath, limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(xamlError);
+            Assert.Null(symbolError);
+            all.AddRange(page!.Items);
+            cursor = page.NextCursor!;
+            if (!page.Truncated) break;
+            Assert.NotNull(cursor);
+        }
+        Assert.Null(cursor);
+        var diagnostic = Assert.Single(all);
+        Assert.Equal("XAML0001", diagnostic.Id);
+        Assert.Contains("UnknownControl", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task resolve_class_avalonia_succeeds()
     {
         using var workspace = AvaloniaWorkspace(AvaloniaWindow("SampleApp.MainWindow"));
@@ -346,6 +467,66 @@ public class XamlDocumentServiceTests
         Assert.Null(symbolError);
         Assert.NotNull(page);
         Assert.Equal(1, service.XmlnsDefinitionCollections);
+    }
+
+    [Fact]
+    public async Task diagnostics_zero_budget_preserves_multiple_errors_from_one_element_without_recollecting_xmlns()
+    {
+        const string axaml = """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:local="using:SampleApp"
+                    x:Class="SampleApp.MainWindow"
+                    x:DataType="local:Customer">
+                <TextBlock Text="{Binding MissingFirst}" Tag="{Binding MissingSecond}" />
+            </Window>
+            """;
+        using var workspace = AvaloniaWorkspace(axaml);
+        using var session = new FakeSession(workspace);
+        var baselineService = Service();
+        var (baseline, baselineXamlError, baselineSymbolError) = await baselineService.GetDiagnosticsAsync(
+            session, AxamlPath, limit: 100, softBudget: TimeSpan.FromSeconds(30));
+        Assert.Null(baselineXamlError);
+        Assert.Null(baselineSymbolError);
+        Assert.Equal(3, baseline!.Items.Count);
+        Assert.Contains(baseline.Items, d => d.Id == "XAML0001" && d.Message.Contains("TextBlock"));
+        Assert.Contains(baseline.Items, d => d.Id == "XAML0003" && d.Message.Contains("MissingFirst"));
+        Assert.Contains(baseline.Items, d => d.Id == "XAML0003" && d.Message.Contains("MissingSecond"));
+
+        var service = Service();
+        var all = new List<DiagnosticItem>();
+        var positions = new HashSet<(int Stage, int Unit, int Offset)>();
+        string? cursor = null;
+        int? expectedFetches = null;
+        var sawPending = false;
+        for (var i = 0; i < 30; i++)
+        {
+            var (page, xamlError, symbolError) = await service.GetDiagnosticsAsync(
+                session, AxamlPath, limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(xamlError);
+            Assert.Null(symbolError);
+            if (expectedFetches is not null)
+            {
+                Assert.Equal(expectedFetches.Value, session.CompilationFetches);
+                expectedFetches = null;
+            }
+            all.AddRange(page!.Items);
+            cursor = page.NextCursor;
+            if (!page.Truncated) break;
+            Assert.NotNull(cursor);
+            Assert.True(ScanPageCursor.TryDecode(cursor, out _, out _, out _, out var stage, out var unit,
+                out var offset, out _, out _, out _));
+            Assert.True(positions.Add((stage, unit, offset)));
+            if (stage == 3 && offset > 0)
+            {
+                sawPending = true;
+                expectedFetches = session.CompilationFetches;
+            }
+        }
+        Assert.Null(cursor);
+        Assert.Equal(baseline.Items, all);
+        Assert.Equal(1, service.XmlnsDefinitionCollections);
+        Assert.True(sawPending);
     }
 
     [Fact]

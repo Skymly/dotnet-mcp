@@ -25,6 +25,7 @@ public sealed class PartialAugmentGenerator : IIncrementalGenerator
 
                 public partial class PartialThing
                 {
+                    public int GeneratedField;
                     public int GeneratedValue => 99;
 
                     // Generated *definition* part: the handwritten implementation pairs

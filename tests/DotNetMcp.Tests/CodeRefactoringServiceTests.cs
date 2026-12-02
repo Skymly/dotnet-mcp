@@ -53,7 +53,7 @@ public class CodeRefactoringServiceTests
         var roslyn = new RoslynLanguageAdapter(new GeneratorQueryService());
         var fake = new FakeAdapter();
         var service = new CodeRefactoringService(new LanguageAdapters([fake, roslyn]), roslyn);
-        var (resolved, _) = await roslyn.ResolveByNameAsync(session, "count");
+        var (resolved, _) = await roslyn.ResolveByNameAsync(session, "Lib.Widget.count");
 
         var (_, error) = await service.ListAsync(session, resolved!.Handle);
         Assert.IsType<RefactoringLanguageNotSupportedError>(error);
@@ -79,7 +79,7 @@ public class CodeRefactoringServiceTests
         var (listed, listError) = await service.ListAsync(session, handle);
         Assert.Null(listError);
 
-        var (draft, error) = await service.BuildPreviewAsync(session, handle, listed!.Items[0].RefactoringIndex);
+        var (draft, error) = await service.BuildPreviewAsync(session, handle, listed!.Items[0].RefactoringIndex, listed.Items[0].ActionId);
         Assert.Null(error);
         Assert.NotNull(draft);
         Assert.NotEmpty(draft!.Documents);
@@ -98,19 +98,59 @@ public class CodeRefactoringServiceTests
 
         session.Epoch++;
 
-        var (_, stale) = await service.BuildPreviewAsync(session, handle, index);
+        var (_, stale) = await service.BuildPreviewAsync(session, handle, index, listed.Items[0].ActionId);
         var mismatch = Assert.IsType<RefactoringListEpochMismatchError>(stale);
         Assert.Equal(SymbolQueryErrorCodes.RefactoringListEpochMismatch, mismatch.Code);
         Assert.Contains("symbol_list_refactorings", mismatch.SuggestedAction, StringComparison.Ordinal);
 
-        var (_, outOfRange) = await service.BuildPreviewAsync(session, handle, 99);
-        Assert.IsType<RefactoringListEpochMismatchError>(outOfRange);
+        var (_, outOfRange) = await service.BuildPreviewAsync(session, handle, 99, listed.Items[0].ActionId);
+        Assert.IsType<RefactoringIndexOutOfRangeError>(outOfRange);
 
         var (relisted, relistError) = await service.ListAsync(session, handle);
         Assert.Null(relistError);
-        var (draft, error) = await service.BuildPreviewAsync(session, handle, relisted!.Items[0].RefactoringIndex);
+        var (_, staleAfterRelist) = await service.BuildPreviewAsync(session, handle, index, listed.Items[0].ActionId);
+        Assert.IsType<RefactoringListEpochMismatchError>(staleAfterRelist);
+        var (draft, error) = await service.BuildPreviewAsync(session, handle, relisted!.Items[0].RefactoringIndex, relisted.Items[0].ActionId);
         Assert.Null(error);
         Assert.NotNull(draft);
+    }
+
+    [Fact]
+    public async Task action_selection_refactoring_out_of_order_list_keeps_new_receipt_valid()
+    {
+        using var workspace = CreateFieldWorkspace();
+        using var initial = new FakeSession(workspace.CurrentSolution);
+        var (service, handle) = await ServiceAndFieldHandleAsync(initial);
+        var document = Assert.Single(workspace.CurrentSolution.Projects.Single().Documents);
+        var original = await document.GetTextAsync();
+        var changed = workspace.CurrentSolution.WithDocumentText(
+            document.Id, SourceText.From("// updated\n" + original));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var oldSession = new FakeSession(workspace.CurrentSolution)
+        {
+            CompilationEntered = entered,
+            CompilationRelease = release
+        };
+        using var newSession = new FakeSession(changed) { Epoch = 2 };
+        var oldTask = service.ListAsync(oldSession, handle);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var (newList, newError) = await service.ListAsync(newSession, handle);
+        Assert.Null(newError);
+        release.TrySetResult();
+        var (oldList, oldError) = await oldTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(oldError);
+        var oldItem = oldList!.Items[0];
+        var newItem = newList!.Items[0];
+        Assert.Equal(oldItem.RefactoringIndex, newItem.RefactoringIndex);
+        Assert.NotEqual(oldItem.ActionId, newItem.ActionId);
+        var (_, stale) = await service.BuildPreviewAsync(newSession, handle, oldItem.RefactoringIndex, oldItem.ActionId);
+        Assert.IsType<RefactoringListEpochMismatchError>(stale);
+        var (_, missing) = await service.BuildPreviewAsync(newSession, handle, newItem.RefactoringIndex, null);
+        Assert.IsType<RefactoringListEpochMismatchError>(missing);
+        var (preview, error) = await service.BuildPreviewAsync(newSession, handle, newItem.RefactoringIndex, newItem.ActionId);
+        Assert.Null(error);
+        Assert.NotNull(preview);
     }
 
     [Fact]
@@ -119,7 +159,7 @@ public class CodeRefactoringServiceTests
         using var workspace = CreateFieldWorkspace();
         using var session = new FakeSession(workspace.CurrentSolution);
         var (service, handle) = await ServiceAndFieldHandleAsync(session);
-        var (_, error) = await service.BuildPreviewAsync(session, handle, 99);
+        var (_, error) = await service.BuildPreviewAsync(session, handle, 99, null);
         Assert.IsType<RefactoringIndexOutOfRangeError>(error);
     }
 
@@ -129,7 +169,7 @@ public class CodeRefactoringServiceTests
         using var workspace = CreateFieldWorkspace();
         using var session = new FakeSession(workspace.CurrentSolution);
         var (service, _) = await ServiceAndFieldHandleAsync(session);
-        var (_, error) = await service.BuildPreviewAsync(session, "", 0);
+        var (_, error) = await service.BuildPreviewAsync(session, "", 0, null);
         Assert.IsType<InvalidSymbolHandleError>(error);
     }
 
@@ -140,8 +180,8 @@ public class CodeRefactoringServiceTests
         using var session = new FakeSession(workspace.CurrentSolution);
         var roslyn = new RoslynLanguageAdapter(new GeneratorQueryService());
         var service = new CodeRefactoringService(new LanguageAdapters([new FakeAdapter(), roslyn]), roslyn);
-        var (resolved, _) = await roslyn.ResolveByNameAsync(session, "count");
-        var (_, error) = await service.BuildPreviewAsync(session, resolved!.Handle, 0);
+        var (resolved, _) = await roslyn.ResolveByNameAsync(session, "Lib.Widget.count");
+        var (_, error) = await service.BuildPreviewAsync(session, resolved!.Handle, 0, null);
         Assert.IsType<RefactoringLanguageNotSupportedError>(error);
     }
 
@@ -153,7 +193,7 @@ public class CodeRefactoringServiceTests
         var roslyn = new RoslynLanguageAdapter(new GeneratorQueryService());
         var service = new CodeRefactoringService(new LanguageAdapters([roslyn]), roslyn);
         var (resolved, _) = await roslyn.ResolveByNameAsync(session, "CustomMarker");
-        var (_, error) = await service.BuildPreviewAsync(session, resolved!.Handle, 0);
+        var (_, error) = await service.BuildPreviewAsync(session, resolved!.Handle, 0, null);
         Assert.IsType<GeneratedSymbolRefactoringRefusedError>(error);
     }
 
@@ -164,7 +204,7 @@ public class CodeRefactoringServiceTests
         using var session = new FakeSession(workspace.CurrentSolution);
         var (service, _) = await ServiceAndFieldHandleAsync(session);
         var handle = SymbolHandle.Create("csharp", ProjectIdOf(workspace), "Lib.Gone").Format();
-        var (_, error) = await service.BuildPreviewAsync(session, handle, 0);
+        var (_, error) = await service.BuildPreviewAsync(session, handle, 0, null);
         Assert.IsType<SymbolNotFoundError>(error);
     }
     private static async Task<(CodeRefactoringService Service, string Handle)> ServiceAndFieldHandleAsync(
@@ -172,7 +212,7 @@ public class CodeRefactoringServiceTests
     {
         var roslyn = new RoslynLanguageAdapter(new GeneratorQueryService());
         var service = new CodeRefactoringService(new LanguageAdapters([roslyn]), roslyn);
-        var (resolved, error) = await roslyn.ResolveByNameAsync(session, "count");
+        var (resolved, error) = await roslyn.ResolveByNameAsync(session, "Lib.Widget.count");
         Assert.Null(error);
         Assert.NotNull(resolved);
         return (service, resolved!.Handle);
@@ -255,6 +295,10 @@ public class CodeRefactoringServiceTests
 
         public long Epoch { get; set; }
 
+        public TaskCompletionSource? CompilationEntered { get; init; }
+
+        public TaskCompletionSource? CompilationRelease { get; init; }
+
         public Solution Solution { get; }
 
         public FSharpWorkspaceSnapshot FSharpSnapshot { get; }
@@ -263,6 +307,11 @@ public class CodeRefactoringServiceTests
             ProjectId projectId,
             CancellationToken cancellationToken = default)
         {
+            if (CompilationEntered is not null && CompilationRelease is not null)
+            {
+                CompilationEntered.TrySetResult();
+                await CompilationRelease.Task.WaitAsync(cancellationToken);
+            }
             var project = Solution.GetProject(projectId)
                 ?? throw new InvalidOperationException($"Project '{projectId.Id}' is not in the session solution.");
             return await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false)

@@ -59,7 +59,7 @@ public static class TrustedGraphGate
 
         var toolchainRoots = ToolchainRoots.Discover();
         var documentPaths = ExistingPaths(projects.SelectMany(static p =>
-            p.Documents.Concat<TextDocument>(p.AdditionalDocuments).Select(static d => d.FilePath)));
+            p.Documents.Concat<TextDocument>(p.AdditionalDocuments).Concat(p.AnalyzerConfigDocuments).Select(static d => d.FilePath)));
         foreach (var path in documentPaths)
         {
             if (!IsTrustedOrToolchain(path, trustedRoots, toolchainRoots))
