@@ -65,7 +65,7 @@ _Avoid_: renaming generated members; writing disk from preview; editing Unverifi
 _Avoid_: generic XML file, WPF/WinUI document
 
 **XAML usage**:
-XAML 文档内一处指向符号的使用点：`x:Class`、element 类型、属性/事件 attribute、`x:DataType`、markup 类型引用、binding 路径段、`x:Name` 生成字段、事件 handler。每个使用点带 `Location` 四元组、`SignatureQualified` 符号键与可重解析句柄；经 `x:DataType` / `x:Class` / 静态 DataContext 解析为 Exact，仅同名匹配为 Unverified。索引按 `(Epoch, ProjectId)` 缓存，Core 接缝为 `IXamlUsageSource`（ADR-0006），会话经 `IXamlUsageSourceProvider` 可选暴露。`symbol_find_references` 已接入：源码命中之后同一分页流追加 Exact 使用点（cursor stage 1，Unverified 不进入），`xamlUsage` 标注种类。`symbol_resolve_at` 亦已接入：已注册文档内的位置反查覆盖使用点，`resolvedFrom=Reference`、`matched` 为使用点 span；落在使用点之外报 `NoSymbolAtPosition`，未接线会话保持 `UnsupportedDocumentForPosition`。`symbol_preview_rename` 已接入：`Exact` 使用点按符号键匹配改写（span 内只替换简单名的一处出现：标识符类整段替换，限定/前缀类尾部替换），`Unverified` 同名提及只报告不修改；`x:Name` 生成字段由此成为唯一可改名的生成符号。
+XAML 文档内一处指向符号的使用点：`x:Class`、element 类型、属性/事件 attribute、`x:DataType`、markup 类型引用、binding 路径段、`x:Name` 生成字段、事件 handler。每个使用点带 `Location` 四元组、展示用 `SignatureQualified` 符号键与归属定义项目的可重解析句柄；键本身不证明跨程序集身份，外部元数据按程序集身份及签名匹配。经 `x:DataType` / `x:Class` / 静态 DataContext 解析为 Exact，仅同名匹配为 Unverified。索引按 `(Epoch, ProjectId)` 缓存，Core 接缝为 `IXamlUsageSource`（ADR-0006），会话经 `IXamlUsageSourceProvider` 可选暴露。`symbol_find_references` 已接入：源码命中之后同一分页流追加 Exact 使用点（cursor stage 1，Unverified 不进入），`xamlUsage` 标注种类。`symbol_resolve_at` 亦已接入：已注册文档内的位置反查 Exact 使用点，`resolvedFrom=Reference`、`matched` 为使用点 span；落在使用点之外或 Unverified 使用点报 `NoSymbolAtPosition`，未接线会话保持 `UnsupportedDocumentForPosition`。`symbol_preview_rename` 已接入：`Exact` 使用点按目标定义身份匹配改写（span 内只替换简单名的一处出现：标识符类整段替换，限定/前缀类尾部替换），`Unverified` 同名提及只报告不修改；`x:Name` 生成字段由此成为唯一可改名的生成符号。
 _Avoid_: XAML document index, usage as a third adapter concept
 
 **Binding path**:
@@ -77,7 +77,7 @@ _Avoid_: code-behind-only DataContext walk
 _Avoid_: treating non-csharp handles as a blanket reject
 
 **P3 F#**:
-工作区可加载 SDK 风格 `.fsproj` / 混合解决方案；语言标记为 `fsharp`。F# 符号使用独立 FCS 栈上的 `fsharp:` SymbolHandle，导航/诊断与 C# 同级；references/callers 的默认范围是定义项目加其传递 F# 依赖方（entireSolution 扩到全部 F# 项目），implementations/type hierarchy 跨 F# 项目合并目录，C#/VB 依赖方不搜索但在页面消息中具名；超出 F# 范围的外部基类型也在页面消息中具名。F# rename 覆盖定义项目与全部 F# 依赖方；对 C#/VB 依赖方仍返回 FSharpCrossProjectRenameUnsupported。F# 源生成器归因不在本分期。
+工作区可加载 SDK 风格 `.fsproj` / 混合解决方案；语言标记为 `fsharp`。F# 符号使用独立 FCS 栈上的 `fsharp:` SymbolHandle，导航/诊断与 C# 同级；references/callers 的默认范围是定义项目加其传递 F# 依赖方（entireSolution 扩到全部 F# 项目），implementations/type hierarchy 跨 F# 项目合并目录，C#/VB 依赖方不搜索但在页面消息中具名；超出 F# 范围的外部基类型也在页面消息中具名。F# rename 覆盖定义项目与全部 F# 依赖方；可见 F# 符号有 C#/VB 依赖方、或可见 C#/VB 符号可能被 F# 项目使用（含可能归属工作区的程序集副本）时，跨语言 rename 返回 FSharpCrossProjectRenameUnsupported。F# 源生成器归因不在本分期。
 _Avoid_: LSP proxy, stuffing F# into Roslyn ISymbol
 
 
@@ -110,7 +110,7 @@ _Avoid_: treating dynamic as SymbolAttribution
 _Avoid_: 0-based columns, startCharacter-style per-tool field names, `#line`-mapped locations
 
 **Diagnostic fix**:
-针对一条 `project_diagnostics` 出现的、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeFixProvider 提供的修复动作，不含项目分析器程序集。`fixIndex` 只对列出时的 Epoch 有效。
+针对一条 `project_diagnostics` 出现的、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeFixProvider 提供的修复动作，不含项目分析器程序集。预览须同时提供同一列表行的 `fixIndex` 和 `actionId`，以证明选择仍属于当前 Epoch 和诊断。
 _Avoid_: invented patch, generic apply_edit, analyzer downloaded just-in-time, reusing fixIndex after Epoch advances
 
 **Fix preview**:
@@ -118,11 +118,11 @@ _Avoid_: invented patch, generic apply_edit, analyzer downloaded just-in-time, r
 _Avoid_: applying a CodeFix without preview
 
 **Fix equivalence key**:
-Roslyn CodeAction.EquivalenceKey，用于把同一文档或同一项目内的等价诊断收成一次 Fix all。
+Roslyn CodeAction.EquivalenceKey，用于把同一文档或同一项目内的等价诊断收成一次 Fix all；等价性仅在所选 provider 内成立。
 _Avoid_: fix-all-in-solution
 
 **Code Refactoring**:
-针对手写符号标识符处、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeRefactoringProvider 提供的命名写操作，不含项目分析器程序集；与 Diagnostic fix 正交（无诊断定位）。`refactoringIndex` 只对列出时的 Epoch 有效。
+针对手写符号标识符处、由 Microsoft.CodeAnalysis C# / VB Features 内置 CodeRefactoringProvider 提供的命名写操作，不含项目分析器程序集；与 Diagnostic fix 正交（无诊断定位）。预览须同时提供同一列表行的 `refactoringIndex` 和 `actionId`，以证明选择仍属于当前 Epoch 和符号。
 _Avoid_: invented patch, extract method selection, change-signature UI, generic apply_edit, reusing refactoringIndex after Epoch advances
 
 **Refactoring preview**:

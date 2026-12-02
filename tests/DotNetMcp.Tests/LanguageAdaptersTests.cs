@@ -6,6 +6,73 @@ namespace DotNetMcp.Tests;
 public class LanguageAdaptersTests
 {
     [Fact]
+    public async Task resolve_uses_one_deadline_for_fallback_and_preserves_caller_cancellation()
+    {
+        using var workspace = CreateWorkspace(out _, out _);
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var primary = new FakeAdapter(LanguageAdapters.CSharpLanguage, LanguageNames.CSharp);
+        var fallback = new FakeAdapter(LanguageAdapters.FSharpLanguage, LanguageNames.FSharp);
+        CancellationToken primaryToken = default;
+        CancellationToken fallbackToken = default;
+        var fallbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary.ResolveHandler = token =>
+        {
+            primaryToken = token;
+            return Task.FromResult<(SymbolResolveSuccess?, SymbolQueryError?)>(
+                (null, new SymbolNotFoundError("not found", "retry")));
+        };
+        fallback.ResolveHandler = async token =>
+        {
+            fallbackToken = token;
+            fallbackStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return (null, null);
+        };
+        var adapters = new LanguageAdapters([primary, fallback],
+            new SoftBudgetOptions { SingleProjectCompile = TimeSpan.FromSeconds(1) });
+        var result = adapters.ResolveByNameAsync(session, "Marker");
+        await fallbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(primaryToken, fallbackToken);
+        var (success, error) = await result.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(success);
+        Assert.IsType<SoftBudgetExceededError>(error);
+        Assert.True(fallbackToken.IsCancellationRequested);
+
+        fallbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var caller = new CancellationTokenSource();
+        var cancelled = adapters.ResolveByNameAsync(session, "Marker", cancellationToken: caller.Token);
+        await fallbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cancelled);
+    }
+
+    [Fact]
+    public async Task resolve_does_not_restart_deadline_after_slow_primary()
+    {
+        using var workspace = CreateWorkspace(out _, out _);
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var primary = new FakeAdapter(LanguageAdapters.CSharpLanguage, LanguageNames.CSharp);
+        var fallback = new FakeAdapter(LanguageAdapters.FSharpLanguage, LanguageNames.FSharp);
+        var primaryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary.ResolveHandler = async token =>
+        {
+            primaryStarted.TrySetResult();
+            var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = token.Register(() => expired.TrySetResult());
+            await expired.Task;
+            return (null, new SymbolNotFoundError("not found", "retry"));
+        };
+        var adapters = new LanguageAdapters([primary, fallback],
+            new SoftBudgetOptions { SingleProjectCompile = TimeSpan.FromSeconds(1) });
+        var pending = adapters.ResolveByNameAsync(session, "Marker");
+        await primaryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (success, error) = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(success);
+        Assert.IsType<SoftBudgetExceededError>(error);
+        Assert.Equal(0, fallback.ResolveCalls);
+    }
+
+    [Fact]
     public void try_get_and_for_project_select_one_owning_fake()
     {
         using var workspace = CreateWorkspace(out var csharp, out var fsharp);
@@ -233,6 +300,7 @@ public class LanguageAdaptersTests
         }
 
         public int ResolveCalls { get; private set; }
+        public Func<CancellationToken, Task<(SymbolResolveSuccess? Success, SymbolQueryError? Error)>>? ResolveHandler { get; set; }
 
         public int RenameCalls { get; private set; }
 
@@ -258,6 +326,7 @@ public class LanguageAdaptersTests
             CancellationToken cancellationToken = default)
         {
             ResolveCalls++;
+            if (ResolveHandler is not null) return ResolveHandler(cancellationToken);
             var handle = SymbolHandle.Create(_language, projectId ?? "proj", name).Format();
             var summary = new SymbolSummary("NamedType", name, null, "Public", projectId ?? "proj", _language);
             return Task.FromResult<(SymbolResolveSuccess?, SymbolQueryError?)>(

@@ -86,7 +86,7 @@ public class XamlResolveNameSeamTests
         {
             await using var fx = new InProcessMcpFixture(
                 TestTrustedRoots.Create(root),
-                FakeSolutionLoader.ImmediateWithAvalonia());
+                FakeSolutionLoader.ImmediateWithAvalonia(includeNameGenerator: false));
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
 
             var missing = await fx.Client.CallToolAsync(

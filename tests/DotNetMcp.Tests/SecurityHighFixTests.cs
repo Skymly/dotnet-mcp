@@ -382,7 +382,7 @@ public class SecurityHighFixTests
             File.CreateSymbolicLink(insideFile, outsideFile);
 
             var outcome = host.WriteDeclaredPaths(
-                [new WorkspaceEditDocument(insideFile, "old", "NEW")]);
+                [new WorkspaceEditDocument(insideFile, "old", "NEW")], host.CurrentEpoch);
 
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PathOutsideTrustedRoots, outcome.Error!.Error);
@@ -441,7 +441,7 @@ public class SecurityHighFixTests
             WaitReady(host);
 
             var outcome = host.WriteDeclaredPaths(
-                [new WorkspaceEditDocument(insideFile, "old", "NEW")]);
+                [new WorkspaceEditDocument(insideFile, "old", "NEW")], host.CurrentEpoch);
 
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PathOutsideTrustedRoots, outcome.Error!.Error);
@@ -520,7 +520,7 @@ public class SecurityHighFixTests
                 [
                     new WorkspaceEditDocument(fileA, "oldA", "newA"),
                     new WorkspaceEditDocument(fileB, "oldB", "newB"),
-                ]);
+                ], host.CurrentEpoch);
 
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PreviewTargetMissing, outcome.Error!.Error);

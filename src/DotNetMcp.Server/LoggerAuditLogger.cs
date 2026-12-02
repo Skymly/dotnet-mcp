@@ -38,7 +38,7 @@ public sealed class LoggerAuditLogger : IAuditLogger
 
         ArgumentException.ThrowIfNullOrWhiteSpace(toolName);
         ArgumentNullException.ThrowIfNull(exception);
-        _logger.LogError(exception, "audit tool_failed tool={ToolName}", toolName);
+        _logger.LogError("audit tool_failed tool={ToolName}", toolName);
     }
 
     private void Write(string kind, string toolName, string? path)

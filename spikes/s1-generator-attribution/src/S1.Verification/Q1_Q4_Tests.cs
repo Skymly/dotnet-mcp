@@ -127,48 +127,70 @@ public sealed class Q3_DriverEquivalenceTests
             _output.WriteLine($"  {g.AssemblyName}::{g.TypeName}");
         }
 
-        var driverHints = runResult.Results
-            .SelectMany(r => r.GeneratedSources.Select(s => (
-                Hint: s.HintName,
-                Text: s.SourceText.ToString(),
-                Generator: r.Generator.GetGeneratorType().FullName)))
+        var driver = runResult.Results
+            .SelectMany(r => r.GeneratedSources.Select(s =>
+            {
+                var type = r.Generator.GetGeneratorType();
+                var assembly = type.Assembly.GetName().Name;
+                Assert.False(string.IsNullOrWhiteSpace(assembly));
+                Assert.False(string.IsNullOrWhiteSpace(type.FullName));
+                return (Assembly: assembly!, Type: type.FullName!, Hint: s.HintName, Text: s.SourceText.ToString());
+            }))
             .ToList();
 
-        var workspaceHints = new List<(string Hint, string Text)>();
+        var workspace = new List<(string Assembly, string Type, string Hint, string Text)>();
         foreach (var doc in workspaceDocs)
         {
+            var identity = AttributionHelpers.TryReflectIdentity(doc);
+            Assert.NotNull(identity);
+            var generator = identity.GetValueOrDefault();
+            Assert.False(string.IsNullOrWhiteSpace(generator.AssemblyName));
+            Assert.False(string.IsNullOrWhiteSpace(generator.TypeName));
             var text = await doc.GetTextAsync();
-            workspaceHints.Add((doc.HintName, text.ToString()));
+            workspace.Add((generator.AssemblyName, generator.TypeName, doc.HintName, text.ToString()));
         }
 
-        _output.WriteLine($"workspaceDocs={workspaceHints.Count}, driverSources={driverHints.Count}");
-
-        var matchedByContent = 0;
-        var matchedByHintOnly = 0;
-        foreach (var w in workspaceHints)
-        {
-            if (driverHints.Any(d => d.Text == w.Text))
-            {
-                matchedByContent++;
-            }
-            else if (driverHints.Any(d => d.Hint == w.Hint))
-            {
-                matchedByHintOnly++;
-            }
-            else
-            {
-                _output.WriteLine($"UNMATCHED workspace HintName={w.Hint}, textLen={w.Text.Length}");
-            }
-        }
-
-        _output.WriteLine($"matchedByContent={matchedByContent}, matchedByHintOnly={matchedByHintOnly}");
-
-        Assert.Equal(workspaceHints.Count, matchedByContent);
-        Assert.Equal(0, matchedByHintOnly);
+        _output.WriteLine($"workspaceDocs={workspace.Count}, driverSources={driver.Count}");
+        AssertEquivalent(driver, workspace);
 
         Assert.Contains(generators, g =>
             g.TypeName.Contains("ObservablePropertyGenerator", StringComparison.Ordinal) ||
             g.AssemblyName.Contains("CommunityToolkit.Mvvm", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Tuple_comparison_rejects_changed_identity_extra_and_duplicate_rows()
+    {
+        (string Assembly, string Type, string Hint, string Text)[] expected =
+        [
+            ("A", "TypeA", "one", "first"),
+            ("B", "TypeB", "two", "second")
+        ];
+        AssertEquivalent(expected, expected.Reverse());
+        Assert.ThrowsAny<Exception>(() => AssertEquivalent(expected,
+            [("Wrong", "TypeA", "one", "first"), expected[1]]));
+        Assert.ThrowsAny<Exception>(() => AssertEquivalent(expected,
+            [expected[0], expected[1], ("C", "TypeC", "three", "third")]));
+        Assert.ThrowsAny<Exception>(() => AssertEquivalent(expected, [expected[0], expected[0]]));
+        _output.WriteLine("Rejected changed generator identity, an extra row, and a duplicate replacing a missing row.");
+    }
+
+    private static void AssertEquivalent(
+        IEnumerable<(string Assembly, string Type, string Hint, string Text)> driver,
+        IEnumerable<(string Assembly, string Type, string Hint, string Text)> workspace)
+    {
+        static (string Assembly, string Type, string Hint, string Text)[] Sorted(
+            IEnumerable<(string Assembly, string Type, string Hint, string Text)> rows) =>
+            rows.OrderBy(row => row.Assembly, StringComparer.Ordinal)
+                .ThenBy(row => row.Type, StringComparer.Ordinal)
+                .ThenBy(row => row.Hint, StringComparer.Ordinal)
+                .ThenBy(row => row.Text, StringComparer.Ordinal).ToArray();
+
+        var expected = Sorted(driver);
+        var actual = Sorted(workspace);
+        Assert.NotEmpty(expected);
+        Assert.NotEmpty(actual);
+        Assert.Equal(expected, actual);
     }
 }
 

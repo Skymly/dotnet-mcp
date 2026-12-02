@@ -18,7 +18,8 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         var options = BenchOptions.Parse(args);
-        Directory.CreateDirectory(SpikePaths.DataDir);
+        var output = Environment.GetEnvironmentVariable("S2_RESULTS_DIR") ?? SpikePaths.DataDir;
+        Directory.CreateDirectory(output);
 
         Console.WriteLine($"Roslyn packages: Microsoft.CodeAnalysis.* 5.6.0");
         Console.WriteLine($"Solution: {options.SolutionPath}");
@@ -74,11 +75,11 @@ internal static class Program
 
         Console.WriteLine(
             $"Load: {report.Load.ProjectCount} projects, {report.Load.ElapsedMs:F0} ms, " +
-            $"peak WS {report.Load.PeakWorkingSetMiB:F1} MiB, failures {report.Load.WorkspaceFailedCount}");
+            $"max entry/exit WS {report.Load.PeakWorkingSetMiB:F1} MiB, load diagnostics {report.Load.WorkspaceFailedCount}");
 
         if (options.Mode is "load")
         {
-            await WriteReportAsync(stamp, "load", report);
+            await WriteReportAsync(output, stamp, "load", report);
             return 0;
         }
 
@@ -92,7 +93,7 @@ internal static class Program
 
         if (options.Mode is "lru" or "all")
         {
-            report.Lru = await MeasureLruAsync(loaded.Solution, options.LruCaps);
+            report.Lru = await MeasureLruAsync(options.SolutionPath, options.LruCaps);
             foreach (var row in report.Lru)
             {
                 Console.WriteLine(
@@ -119,7 +120,7 @@ internal static class Program
             }
         }
 
-        await WriteReportAsync(stamp, options.Mode, report);
+        await WriteReportAsync(output, stamp, options.Mode, report);
         PrintSoftBudgetHints(report);
         return 0;
     }
@@ -135,31 +136,26 @@ internal static class Program
             .ToList();
     }
 
-    private static async Task<CompileMetrics> MeasureCompileAsync(Solution solution, int sampleSize)
+    internal static async Task<CompileMetrics> MeasureCompileAsync(Solution solution, int sampleSize)
     {
-        var projects = solution.Projects.ToArray();
-        var sample = projects
-            .OrderBy(p => p.Name, StringComparer.Ordinal)
-            .Take(Math.Min(sampleSize, projects.Length))
-            .ToArray();
-
-        var sampleTimings = new List<NamedTiming>(sample.Length);
+        var projects = solution.Projects.OrderBy(p => p.Name, StringComparer.Ordinal)
+            .ThenBy(p => p.FilePath, StringComparer.Ordinal).ToArray();
+        var visited = new HashSet<ProjectId>();
+        var visits = new List<ProjectVisit>(projects.Length);
+        var sampleTimings = new List<NamedTiming>();
         using var metrics = ProcessMetrics.Start();
         var fullSw = Stopwatch.StartNew();
 
-        foreach (var project in sample)
+        foreach (var project in projects)
         {
             var sw = Stopwatch.StartNew();
-            _ = await project.GetCompilationAsync();
+            _ = await project.GetCompilationAsync()
+                ?? throw new InvalidOperationException($"No compilation for {project.Name}.");
             sw.Stop();
-            sampleTimings.Add(new NamedTiming { Name = project.Name, ElapsedMs = sw.Elapsed.TotalMilliseconds });
-            metrics.Sample();
-        }
-
-        // Full compile remaining if sample < all
-        foreach (var project in projects.Skip(sample.Length))
-        {
-            _ = await project.GetCompilationAsync();
+            if (!visited.Add(project.Id)) throw new InvalidOperationException("Repeated compilation visit.");
+            visits.Add(new ProjectVisit(project.Name, project.Id.Id));
+            if (sampleTimings.Count < sampleSize)
+                sampleTimings.Add(new NamedTiming { Name = project.Name, ElapsedMs = sw.Elapsed.TotalMilliseconds });
             metrics.Sample();
         }
 
@@ -169,7 +165,8 @@ internal static class Program
         return new CompileMetrics
         {
             SampleSize = times.Count,
-            ProjectCount = projects.Length,
+            ProjectCount = visited.Count,
+            Visits = visits,
             P50Ms = Percentile(times, 0.50),
             P95Ms = Percentile(times, 0.95),
             MaxMs = times.Count == 0 ? 0 : times[^1],
@@ -182,20 +179,18 @@ internal static class Program
         };
     }
 
-    private static async Task<List<LruMetrics>> MeasureLruAsync(Solution solution, int[] caps)
+    private static async Task<List<LruMetrics>> MeasureLruAsync(string solutionPath, int[] caps)
     {
-        var projects = solution.Projects.OrderBy(p => p.Name, StringComparer.Ordinal).ToArray();
-        if (projects.Length == 0)
-        {
-            return [];
-        }
-
-        // Pick a stable symbol from the middle project for the query sequence.
-        var anchor = projects[Math.Min(projects.Length / 2, projects.Length - 1)];
         var results = new List<LruMetrics>();
-
-        foreach (var cap in caps)
+        // Counterbalance order; do not let a later capacity inherit earlier Roslyn compilations.
+        foreach (var (cap, index) in caps.Concat(caps.Reverse()).Select((cap, i) => (cap, i)))
         {
+            await using var fresh = await SolutionLoader.OpenSolutionAsync(solutionPath);
+            var solution = fresh.Solution;
+            var projects = solution.Projects.OrderBy(p => p.Name, StringComparer.Ordinal)
+                .ThenBy(p => p.FilePath, StringComparer.Ordinal).ToArray();
+            if (projects.Length == 0) throw new InvalidOperationException("No projects to measure.");
+            var anchor = projects[projects.Length / 2];
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -244,6 +239,8 @@ internal static class Program
 
             results.Add(new LruMetrics
             {
+                Order = index + 1,
+                Repetition = index < caps.Length ? 1 : 2,
                 Capacity = cap,
                 CapacityLabel = cap <= 0 ? "unlimited" : cap.ToString(),
                 SequenceElapsedMs = sw.Elapsed.TotalMilliseconds,
@@ -395,14 +392,14 @@ internal static class Program
         }
     }
 
-    private static async Task WriteReportAsync(string stamp, string mode, BenchReport report)
+    private static async Task WriteReportAsync(string output, string stamp, string mode, BenchReport report)
     {
-        var path = Path.Combine(SpikePaths.DataDir, $"{stamp}-{mode}.json");
+        var path = Path.Combine(output, $"{stamp}-{mode}.json");
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(report, JsonOptions));
         Console.WriteLine($"Wrote {path}");
 
         // Also keep a stable latest pointer for CONCLUSIONS.
-        var latest = Path.Combine(SpikePaths.DataDir, $"latest-{mode}.json");
+        var latest = Path.Combine(output, $"latest-{mode}.json");
         await File.WriteAllTextAsync(latest, JsonSerializer.Serialize(report, JsonOptions));
     }
 
@@ -486,6 +483,7 @@ internal sealed class BenchReport
 
 internal sealed class LoadMetrics
 {
+    public string WorkingSetBasis { get; } = "Maximum of current-process WorkingSet64 at load entry and exit; not a continuous or process-tree peak.";
     public double ElapsedMs { get; set; }
     public double PeakWorkingSetMiB { get; set; }
     public int ProjectCount { get; set; }
@@ -498,6 +496,7 @@ internal sealed class LoadMetrics
 
 internal sealed class CompileMetrics
 {
+    public List<ProjectVisit> Visits { get; set; } = [];
     public int SampleSize { get; set; }
     public int ProjectCount { get; set; }
     public double P50Ms { get; set; }
@@ -508,6 +507,8 @@ internal sealed class CompileMetrics
     public List<NamedTiming> SampleProjectTimesMs { get; set; } = [];
 }
 
+internal sealed record ProjectVisit(string Name, Guid ProjectId);
+
 internal sealed class NamedTiming
 {
     public string Name { get; set; } = "";
@@ -516,6 +517,9 @@ internal sealed class NamedTiming
 
 internal sealed class LruMetrics
 {
+    public int Order { get; set; }
+    public int Repetition { get; set; }
+    public string InitialState { get; } = "New MSBuildWorkspace and empty LRU; workspace open excluded; process/JIT and OS caches shared.";
     public int Capacity { get; set; }
     public string CapacityLabel { get; set; } = "";
     public double SequenceElapsedMs { get; set; }

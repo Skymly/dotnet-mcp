@@ -64,16 +64,20 @@ public sealed partial class FSharpSymbolQueryService
                 "Rename only private symbols or symbols without C#/VB dependents; cross-language rename is not supported."));
         }
 
-        var target = DefiningUse(check, item)?.Symbol;
         var edits = new Dictionary<string, List<(int Start, int Length)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var scanned in ScanScope(session.FSharpSnapshot, project, entireSolution: false))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var scannedCheck = ReferenceEquals(scanned, project)
-                ? check
-                : (await CheckProjectAsync(
+            var scannedCheck = check;
+            IReadOnlyList<FSharpCatalogItem> local = [];
+            if (!ReferenceEquals(scanned, project))
+            {
+                var result = await CheckProjectAsync(
                         session.FSharpSnapshot, scanned, session.FSharpSnapshot.Epoch, cancellationToken)
-                    .ConfigureAwait(false)).Check;
+                    .ConfigureAwait(false);
+                scannedCheck = result.Check;
+                local = FlattenCatalog(result.Items).ToList();
+            }
             if (scannedCheck is null)
             {
                 continue;
@@ -82,7 +86,7 @@ public sealed partial class FSharpSymbolQueryService
             foreach (var use in scannedCheck.GetAllUsesOfAllSymbols(null))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!SameSymbolUse(use.Symbol, item, target))
+                if (!SameSymbolUse(use.Symbol, item, scanned, local, session.FSharpSnapshot))
                 {
                     continue;
                 }
@@ -255,7 +259,7 @@ public sealed partial class FSharpSymbolQueryService
         }
 
         return slice.EndsWith("." + oldName, StringComparison.Ordinal) &&
-               slice.All(static ch => char.IsLetterOrDigit(ch) || ch is '_' or '.');
+               slice.Split('.').All(PrettyNaming.IsIdentifierName);
     }
 
     private static string? LastIdentifier(string? name)

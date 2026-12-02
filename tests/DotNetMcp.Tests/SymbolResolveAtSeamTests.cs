@@ -1,4 +1,9 @@
+using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
+using Microsoft.CodeAnalysis.VisualBasic;
 
 namespace DotNetMcp.Tests;
 
@@ -9,6 +14,302 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class SymbolResolveAtSeamTests
 {
+    [Fact]
+    public async Task csharp_reference_to_vb_member_uses_vb_definition_handle()
+    {
+        var root = CreateTempDir("cross-language");
+        var solution = Path.Combine(root, "App.slnx");
+        var vb = Path.Combine(root, "Widget.vb");
+        var cs = Path.Combine(root, "Consumer.cs");
+        const string vbText = """
+            Namespace VbLib
+                Public Class Widget
+                    Public Function Echo(value As Integer) As Integer
+                        Return value
+                    End Function
+                End Class
+                Public Class Base(Of T)
+                End Class
+                Public Interface IStore(Of T)
+                End Interface
+                Public Interface IService
+                    Function Transform(value As Integer) As Integer
+                End Interface
+            End Namespace
+            """;
+        const string csText = "using VbLib; namespace CsLib; public class Consumer : Base<int>, IStore<string>, IService { public int Call(Widget w) => w.Echo(1); public int Transform(int value) => value; }\n";
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        await File.WriteAllTextAsync(vb, vbText);
+        await File.WriteAllTextAsync(cs, csText);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                new FakeSolutionLoader(TimeSpan.Zero, () => CreateCrossLanguageGraph(root, vb, cs, vbText, csText)),
+                new WorkspaceHostOptions { FileWatcher = new ManualWorkspaceFileWatcher() });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var (declLine, declCol) = PositionOf(vb, "Function Echo(value", "Echo");
+            var (usageLine, usageCol) = PositionOf(cs, "w.Echo(1)", "Echo");
+            var declaration = await ResolveAtAsync(fx, vb, declLine, declCol);
+            var usage = await ResolveAtAsync(fx, cs, usageLine, usageCol);
+            Assert.StartsWith("vb:", declaration.Handle, StringComparison.Ordinal);
+            Assert.Equal(declaration.Handle, usage.Handle);
+            Assert.Equal(declaration.Summary.ProjectId, usage.Summary.ProjectId);
+            Assert.Equal((usageLine, usageCol), (usage.Matched.Line, usage.Matched.Column));
+            await AssertSummaryRoundTripsAsync(fx, usage.Handle);
+            var projects = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            Assert.True(projects.IsError is not true, InProcessMcpFixture.TextOf(projects));
+            var csProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projects).Projects,
+                p => p.Name == "CsLib");
+            var named = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "VbLib.Widget.Echo", ["projectId"] = csProject.ProjectId });
+            Assert.True(named.IsError is not true, InProcessMcpFixture.TextOf(named));
+            Assert.Equal(declaration.Handle, InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(named).Handle);
+            var (baseLine, baseCol) = PositionOf(vb, "Class Base(Of T)", "Base");
+            var (ifaceLine, ifaceCol) = PositionOf(vb, "Interface IStore(Of T)", "IStore");
+            var baseDefinition = await ResolveAtAsync(fx, vb, baseLine, baseCol);
+            var interfaceDefinition = await ResolveAtAsync(fx, vb, ifaceLine, ifaceCol);
+            var (consumerLine, consumerCol) = PositionOf(cs, "class Consumer :", "Consumer");
+            var consumer = await ResolveAtAsync(fx, cs, consumerLine, consumerCol);
+            var hierarchy = await fx.Client.CallToolAsync("symbol_type_hierarchy",
+                new Dictionary<string, object?> { ["handle"] = consumer.Handle });
+            Assert.True(hierarchy.IsError is not true, InProcessMcpFixture.TextOf(hierarchy));
+            var items = InProcessMcpFixture.Deserialize<SymbolTypeHierarchyResultDto>(hierarchy).Items;
+            var baseItem = Assert.Single(items, item => item.Summary.DisplayName == "Base<int>");
+            var interfaceItem = Assert.Single(items, item => item.Summary.DisplayName == "IStore<string>");
+            Assert.Equal(baseDefinition.Handle, baseItem.Handle);
+            Assert.Equal(interfaceDefinition.Handle, interfaceItem.Handle);
+            await AssertSummaryRoundTripsAsync(fx, baseItem.Handle);
+            await AssertSummaryRoundTripsAsync(fx, interfaceItem.Handle);
+            var (serviceLine, serviceCol) = PositionOf(vb, "Function Transform(value As Integer)", "Transform");
+            var serviceMethod = await ResolveAtAsync(fx, vb, serviceLine, serviceCol);
+            var (implLine, implCol) = PositionOf(cs, "int Transform(int value)", "Transform");
+            var implementation = await ResolveAtAsync(fx, cs, implLine, implCol);
+            var implementations = await fx.Client.CallToolAsync("symbol_find_implementations",
+                new Dictionary<string, object?> { ["handle"] = serviceMethod.Handle });
+            Assert.True(implementations.IsError is not true, InProcessMcpFixture.TextOf(implementations));
+            var implementationItems = InProcessMcpFixture.Deserialize<SymbolFindImplementationsResultDto>(implementations).Items;
+            Assert.Equal(implementation.Handle, Assert.Single(implementationItems).Handle);
+            var (callerLine, callerCol) = PositionOf(cs, "int Call(Widget w)", "Call");
+            var caller = await ResolveAtAsync(fx, cs, callerLine, callerCol);
+            var callers = await fx.Client.CallToolAsync("symbol_find_callers",
+                new Dictionary<string, object?> { ["handle"] = declaration.Handle });
+            Assert.True(callers.IsError is not true, InProcessMcpFixture.TextOf(callers));
+            Assert.Equal(caller.Handle, Assert.Single(InProcessMcpFixture.Deserialize<SymbolFindCallersResultDto>(callers).Items).CallerHandle);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static LoadedSolution CreateCrossLanguageGraph(string root, string vb, string cs, string vbText, string csText)
+    {
+        var workspace = new AdhocWorkspace();
+        var vbId = ProjectId.CreateNewId();
+        var csId = ProjectId.CreateNewId();
+        var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(vbId, VersionStamp.Create(),
+            "VbLib", "VbLib", LanguageNames.VisualBasic, filePath: Path.Combine(root, "VbLib.vbproj")));
+        solution = solution.AddProject(ProjectInfo.Create(csId, VersionStamp.Create(),
+            "CsLib", "CsLib", LanguageNames.CSharp, filePath: Path.Combine(root, "CsLib.csproj")));
+        solution = solution.WithProjectCompilationOptions(vbId, new VisualBasicCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        solution = solution.WithProjectCompilationOptions(csId, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        solution = solution.AddMetadataReference(vbId, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        solution = solution.AddMetadataReference(csId, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        solution = solution.AddDocument(DocumentId.CreateNewId(vbId), Path.GetFileName(vb), SourceText.From(vbText), filePath: vb);
+        solution = solution.AddDocument(DocumentId.CreateNewId(csId), Path.GetFileName(cs), SourceText.From(csText), filePath: cs);
+        solution = solution.AddProjectReference(csId, new ProjectReference(vbId));
+        Assert.True(workspace.TryApplyChanges(solution));
+        return new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+    }
+
+    [Fact]
+    public async Task cross_project_reference_resolves_to_definition_owner_and_finds_all_references()
+    {
+        var root = CreateTempDir("owner");
+        var solution = Path.Combine(root, "App.slnx");
+        var lib = Path.Combine(root, "Lib.cs");
+        var alpha = Path.Combine(root, "Alpha.cs");
+        var beta = Path.Combine(root, "Beta.cs");
+        const string libText = "namespace Lib; public class Widget { public void Method() { } }\n";
+        const string alphaText = "using Lib; namespace Alpha; public class Consumer { public void Call(Widget w) => w.Method(); }\n";
+        const string betaText = "using Lib; namespace Beta; public class Consumer { public void Call(Widget w) => w.Method(); }\n";
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        await File.WriteAllTextAsync(lib, libText);
+        await File.WriteAllTextAsync(alpha, alphaText);
+        await File.WriteAllTextAsync(beta, betaText);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                new FakeSolutionLoader(TimeSpan.Zero, () => CreateOwnerGraph(root, lib, alpha, beta, libText, alphaText, betaText)),
+                new WorkspaceHostOptions { FileWatcher = new ManualWorkspaceFileWatcher() });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var (declLine, declCol) = PositionOf(lib, "void Method()", "Method");
+            var (alphaLine, alphaCol) = PositionOf(alpha, "w.Method()", "Method");
+            var (betaLine, betaCol) = PositionOf(beta, "w.Method()", "Method");
+            var declaration = await ResolveAtAsync(fx, lib, declLine, declCol);
+            var reference = await ResolveAtAsync(fx, alpha, alphaLine, alphaCol);
+            Assert.Equal(declaration.Handle, reference.Handle);
+            Assert.Equal(declaration.Summary.ProjectId, reference.Summary.ProjectId);
+            Assert.Equal("Reference", reference.ResolvedFrom);
+            Assert.Equal("Method", reference.Matched.Text);
+            Assert.Equal((alphaLine, alphaCol, alphaLine, alphaCol + "Method".Length),
+                (reference.Matched.Line, reference.Matched.Column, reference.Matched.EndLine, reference.Matched.EndColumn));
+            var named = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "Lib.Widget.Method" });
+            Assert.True(named.IsError is not true, InProcessMcpFixture.TextOf(named));
+            Assert.Equal(declaration.Handle, InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(named).Handle);
+            var projects = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            Assert.True(projects.IsError is not true, InProcessMcpFixture.TextOf(projects));
+            var alphaProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projects).Projects,
+                p => p.Name == "Alpha");
+            var scopedName = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "Lib.Widget.Method", ["projectId"] = alphaProject.ProjectId });
+            Assert.True(scopedName.IsError is not true, InProcessMcpFixture.TextOf(scopedName));
+            Assert.Equal(declaration.Handle, InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(scopedName).Handle);
+            var refs = await fx.Client.CallToolAsync("symbol_find_references",
+                new Dictionary<string, object?> { ["handle"] = reference.Handle });
+            Assert.True(refs.IsError is not true, InProcessMcpFixture.TextOf(refs));
+            var items = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(refs).Items;
+            Assert.Equal(
+                new[] { (lib, declLine, declCol), (alpha, alphaLine, alphaCol), (beta, betaLine, betaCol) }.OrderBy(x => x.Item1).ToArray(),
+                items.Select(x => (x.FilePath!, x.Line!.Value, x.Column!.Value)).OrderBy(x => x.Item1).ToArray());
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static LoadedSolution CreateOwnerGraph(
+        string root, string lib, string alpha, string beta, string libText, string alphaText, string betaText)
+    {
+        var workspace = new AdhocWorkspace();
+        var solution = workspace.CurrentSolution;
+        var ids = new[] { ProjectId.CreateNewId(), ProjectId.CreateNewId(), ProjectId.CreateNewId() };
+        var files = new[] { lib, alpha, beta };
+        var sources = new[] { libText, alphaText, betaText };
+        var names = new[] { "Lib", "Alpha", "Beta" };
+        for (var i = 0; i < ids.Length; i++)
+        {
+            solution = solution.AddProject(ProjectInfo.Create(ids[i], VersionStamp.Create(), names[i], names[i],
+                LanguageNames.CSharp, filePath: Path.Combine(root, names[i] + ".csproj")));
+            solution = solution.WithProjectCompilationOptions(ids[i], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            solution = solution.AddMetadataReference(ids[i], MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+            solution = solution.AddDocument(DocumentId.CreateNewId(ids[i]), Path.GetFileName(files[i]), SourceText.From(sources[i]), filePath: files[i]);
+        }
+        solution = solution.AddProjectReference(ids[1], new ProjectReference(ids[0]));
+        solution = solution.AddProjectReference(ids[2], new ProjectReference(ids[0]));
+        Assert.True(workspace.TryApplyChanges(solution));
+        return new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+    }
+
+    [Fact]
+    public async Task file_local_members_have_distinct_rebindable_handles_and_rename_only_the_selected_file()
+    {
+        var root = CreateTempDir("file-local");
+        var project = Path.Combine(root, "App.csproj");
+        var first = Path.Combine(root, "First.cs");
+        var second = Path.Combine(root, "Second.cs");
+        const string source = "namespace Normal;\nfile class EntityCache { public int Marker { get; set; } public class Inner { public int Nested { get; set; } } }\n";
+        await File.WriteAllTextAsync(project, "<Project />");
+        await File.WriteAllTextAsync(first, source);
+        await File.WriteAllTextAsync(second, source);
+        try
+        {
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                new FakeSolutionLoader(TimeSpan.Zero, () => CreateFileLocalLoaded(project, first, second, source)),
+                new WorkspaceHostOptions { FileWatcher = new ManualWorkspaceFileWatcher() });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, project);
+            var (line, col) = PositionOf(first, "public int Marker", "Marker");
+            var a = await ResolveAtAsync(fx, first, line, col);
+            var b = await ResolveAtAsync(fx, second, line, col);
+            Assert.NotEqual(a.Handle, b.Handle);
+            Assert.DoesNotContain(root, a.Handle, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(root, b.Handle, StringComparison.OrdinalIgnoreCase);
+            Assert.True(SymbolHandle.TryParse(a.Handle, out var parsedA, out _));
+            Assert.StartsWith("Normal.EntityCache.Marker|file:", parsedA!.SignatureQualifiedName, StringComparison.Ordinal);
+            await AssertSummaryRoundTripsAsync(fx, a.Handle);
+            await AssertSummaryRoundTripsAsync(fx, b.Handle);
+            var (nestedLine, nestedCol) = PositionOf(first, "public int Nested", "Nested");
+            var nestedA = await ResolveAtAsync(fx, first, nestedLine, nestedCol);
+            var nestedB = await ResolveAtAsync(fx, second, nestedLine, nestedCol);
+            Assert.NotEqual(nestedA.Handle, nestedB.Handle);
+            await AssertSummaryRoundTripsAsync(fx, nestedA.Handle);
+            await AssertSummaryRoundTripsAsync(fx, nestedB.Handle);
+            foreach (var (handle, expected) in new[] { (a.Handle, first), (b.Handle, second) })
+            {
+                var definition = await fx.Client.CallToolAsync("symbol_goto_definition",
+                    new Dictionary<string, object?> { ["handle"] = handle });
+                Assert.True(definition.IsError is not true, InProcessMcpFixture.TextOf(definition));
+                var location = Assert.Single(InProcessMcpFixture.Deserialize<SymbolDefinitionResultDto>(definition).Locations);
+                Assert.Equal(expected, location.FilePath);
+            }
+            var epoch = fx.WorkspaceHost.CurrentEpoch;
+            await File.WriteAllTextAsync(first, "// shifted\n" + source);
+            var drift = fx.WorkspaceHost.CheckDrift();
+            Assert.Equal(epoch + 1, drift.Epoch);
+            Assert.Contains(drift.Drifted, d => d.Path == first && d.Repaired);
+            var (shiftedLine, shiftedCol) = PositionOf(first, "public int Marker", "Marker");
+            Assert.Equal(line + 1, shiftedLine);
+            var shifted = await ResolveAtAsync(fx, first, shiftedLine, shiftedCol);
+            Assert.Equal(a.Handle, shifted.Handle);
+            var (shiftedNestedLine, shiftedNestedCol) = PositionOf(first, "public int Nested", "Nested");
+            var shiftedNested = await ResolveAtAsync(fx, first, shiftedNestedLine, shiftedNestedCol);
+            Assert.Equal(nestedA.Handle, shiftedNested.Handle);
+            await AssertSummaryRoundTripsAsync(fx, a.Handle);
+            await AssertSummaryRoundTripsAsync(fx, b.Handle);
+            var before = await File.ReadAllBytesAsync(first);
+            var ambiguous = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "Normal.EntityCache.Marker" });
+            Assert.True(ambiguous.IsError is true, InProcessMcpFixture.TextOf(ambiguous));
+            Assert.Equal(PolicyErrorCodes.SymbolAmbiguous, InProcessMcpFixture.Deserialize<PolicyErrorDto>(ambiguous).Error);
+            var (typeLine, typeColumn) = PositionOf(first, "class EntityCache", "EntityCache");
+            var type = await ResolveAtAsync(fx, first, typeLine, typeColumn);
+            var typePreview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                new Dictionary<string, object?> { ["handle"] = type.Handle, ["newName"] = "ItemCache" });
+            Assert.True(typePreview.IsError is not true, InProcessMcpFixture.TextOf(typePreview));
+            Assert.Contains(a.Handle, InProcessMcpFixture.Deserialize<SymbolPreviewRenameResultDto>(typePreview).InvalidatedHandles);
+            Assert.True(SymbolHandle.TryParse(b.Handle, out var parsed, out _));
+            var oldHandle = SymbolHandle.Create(parsed!.Language, parsed.ProjectId, "Normal.EntityCache.Marker").Format();
+            var oldSummary = await fx.Client.CallToolAsync("symbol_summary",
+                new Dictionary<string, object?> { ["handle"] = oldHandle });
+            Assert.True(oldSummary.IsError is true, InProcessMcpFixture.TextOf(oldSummary));
+            Assert.Equal(PolicyErrorCodes.SymbolNotFound, InProcessMcpFixture.Deserialize<PolicyErrorDto>(oldSummary).Error);
+            var preview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                new Dictionary<string, object?> { ["handle"] = b.Handle, ["newName"] = "Tag" });
+            Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
+            var body = InProcessMcpFixture.Deserialize<SymbolPreviewRenameResultDto>(preview);
+            Assert.Equal(second, Assert.Single(body.Documents).Path);
+            var apply = await fx.Client.CallToolAsync("symbol_apply_rename",
+                new Dictionary<string, object?> { ["previewId"] = body.PreviewId });
+            Assert.True(apply.IsError is not true, InProcessMcpFixture.TextOf(apply));
+            Assert.Equal(new[] { second }, InProcessMcpFixture.Deserialize<SymbolApplyRenameResultDto>(apply).WrittenPaths);
+            Assert.Equal(before, await File.ReadAllBytesAsync(first));
+            Assert.Equal(source.Replace("Marker", "Tag", StringComparison.Ordinal), await File.ReadAllTextAsync(second));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static LoadedSolution CreateFileLocalLoaded(string projectPath, string first, string second, string source)
+    {
+        var workspace = new AdhocWorkspace();
+        var project = ProjectId.CreateNewId();
+        var solution = workspace.CurrentSolution.AddProject(ProjectInfo.Create(
+            project, VersionStamp.Create(), "App", "App", LanguageNames.CSharp, filePath: projectPath));
+        solution = solution.WithProjectParseOptions(project, new CSharpParseOptions(Microsoft.CodeAnalysis.CSharp.LanguageVersion.Preview));
+        solution = solution.WithProjectCompilationOptions(project, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        solution = solution.AddMetadataReference(project, MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+        solution = solution.AddDocument(DocumentId.CreateNewId(project), Path.GetFileName(first), SourceText.From(source), filePath: first);
+        solution = solution.AddDocument(DocumentId.CreateNewId(project), Path.GetFileName(second), SourceText.From(source), filePath: second);
+        Assert.True(workspace.TryApplyChanges(solution));
+        var compilation = workspace.CurrentSolution.GetProject(project)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        Assert.DoesNotContain(compilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+        return new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+    }
+
     // ------------------------------------------------------------------
     // C#: declarations, references, normalized positions
     // ------------------------------------------------------------------
@@ -88,6 +389,7 @@ public class SymbolResolveAtSeamTests
             var listHit = await ResolveAtAsync(fx, widgetPath, listLine, listCol);
             Assert.Equal("List<T>", listHit.Summary.DisplayName);
             Assert.Equal("System.Collections.Generic", listHit.Summary.ContainingSymbol);
+            Assert.Equal(ctorHit.Summary.ProjectId, listHit.Summary.ProjectId);
 
             foreach (var hit in new[] { varHit, ctorHit, twiceHit, aliasHit, aliasUseHit, listHit })
             {
@@ -719,6 +1021,7 @@ public class SymbolResolveAtSeamTests
             ["handle"] = handle
         });
         Assert.True(summary.IsError is not true, InProcessMcpFixture.TextOf(summary));
+        Assert.Equal(handle, InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(summary).Handle);
     }
 
     /// <summary>1-based (line, column) of <paramref name="token"/> inside the line containing <paramref name="containing"/>.</summary>
@@ -754,7 +1057,7 @@ public class SymbolResolveAtSeamTests
     {
         var path = Path.Combine(Path.GetTempPath(), $"dotnet-mcp-resolve-at-{label}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
-        return path;
+        return PathPolicy.Normalize(path);
     }
 
     private static void TryDelete(string path)

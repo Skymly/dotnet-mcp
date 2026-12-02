@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -28,6 +31,13 @@ public static class MsBuildBootstrap
                 if (sdkDir is not null)
                 {
                     MSBuildLocator.RegisterMSBuildPath(sdkDir);
+                    if (!AppDomain.CurrentDomain.GetAssemblies().Any(
+                            assembly => assembly.GetName().Name == "Microsoft.Build.Framework"))
+                    {
+                        var frameworkPath = Path.Combine(sdkDir, "Microsoft.Build.Framework.dll");
+                        if (File.Exists(frameworkPath))
+                            AssemblyLoadContext.Default.LoadFromAssemblyPath(frameworkPath);
+                    }
                 }
                 else
                 {
@@ -54,14 +64,27 @@ public static class MsBuildBootstrap
     /// <summary>
     /// Newest SDK version directory (<c>.../dotnet/sdk/x.y.z</c>) that this process can load MSBuild from, or null.
     /// </summary>
-    internal static string? TryFindNewestSdkDirectory() =>
-        TryFindNewestSdkDirectory(
-        [
+    internal static string? TryFindNewestSdkDirectory()
+    {
+        var roots = new List<string?>
+        {
             Environment.GetEnvironmentVariable("DOTNET_ROOT"),
             Environment.GetEnvironmentVariable("DOTNET_ROOT_X64"),
-            @"C:\Program Files\dotnet",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet"),
-        ]);
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrWhiteSpace(programFiles) && Path.IsPathFullyQualified(programFiles))
+            {
+                roots.Add(Path.Combine(programFiles, "dotnet"));
+            }
+        }
+        else
+        {
+            roots.Add(ToolchainRoots.FindInstallRoot(RuntimeEnvironment.GetRuntimeDirectory()));
+        }
+        return TryFindNewestSdkDirectory(roots);
+    }
 
     internal static string? TryFindNewestSdkDirectory(IEnumerable<string?> roots) =>
         TryFindNewestSdkDirectory(roots, Environment.Version.Major);
@@ -76,7 +99,8 @@ public static class MsBuildBootstrap
     /// </summary>
     internal static string? TryFindNewestSdkDirectory(IEnumerable<string?> roots, int runtimeMajorVersion)
     {
-        foreach (var root in roots.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var root in roots.Where(r => !string.IsNullOrWhiteSpace(r) && Path.IsPathFullyQualified(r))
+                     .Distinct(PathPolicy.Comparer))
         {
             var sdkRoot = Path.Combine(root!, "sdk");
             if (!Directory.Exists(sdkRoot))
@@ -221,6 +245,18 @@ public sealed class MsBuildSolutionLoader : ISolutionLoader
         }
 
         await EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+
+        try
+        {
+            loaded.EvaluatedReferenceInputs = EvaluatedReferenceCapture.Capture(
+                loaded.Solution, (loaded.Workspace as MSBuildWorkspace)?.Properties, _trustedRoots, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            await loaded.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         // Only after the gate: the analyzer files are known to sit under trusted or toolchain roots.
         warnings.AddRange(AnalyzerCompilerSkew.Detect(loaded.Solution));

@@ -86,7 +86,7 @@ public class DiagnosticFixServiceTests
         var index = listed!.Items[0].FixIndex;
 
         var (draft, error) = await service.BuildPreviewAsync(
-            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, index);
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, index, listed.Items[0].ActionId);
         Assert.Null(error);
         Assert.NotNull(draft);
         Assert.NotEmpty(draft!.Documents);
@@ -108,22 +108,80 @@ public class DiagnosticFixServiceTests
         session.Epoch++;
 
         var (_, stale) = await service.BuildPreviewAsync(
-            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, index);
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, index, listed.Items[0].ActionId);
         var mismatch = Assert.IsType<FixListEpochMismatchError>(stale);
         Assert.Equal(SymbolQueryErrorCodes.FixListEpochMismatch, mismatch.Code);
         Assert.Contains("diagnostics_list_fixes", mismatch.SuggestedAction, StringComparison.Ordinal);
 
         var (_, outOfRange) = await service.BuildPreviewAsync(
-            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, fixIndex: 99);
-        Assert.IsType<FixListEpochMismatchError>(outOfRange);
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, fixIndex: 99, actionId: listed.Items[0].ActionId);
+        Assert.IsType<FixIndexOutOfRangeError>(outOfRange);
 
         var (relisted, relistError) = await service.ListFixesAsync(
             session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null);
         Assert.Null(relistError);
+        var (_, staleAfterRelist) = await service.BuildPreviewAsync(
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, index, listed.Items[0].ActionId);
+        Assert.IsType<FixListEpochMismatchError>(staleAfterRelist);
         var (draft, error) = await service.BuildPreviewAsync(
-            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, relisted!.Items[0].FixIndex);
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, relisted!.Items[0].FixIndex, relisted.Items[0].ActionId);
         Assert.Null(error);
         Assert.NotNull(draft);
+    }
+
+    [Fact]
+    public async Task action_selection_relist_and_out_of_order_completion_keep_new_receipt_valid()
+    {
+        using var workspace = CreateWorkspace(
+            @"C:\fake\ActionSelection.csproj",
+            ("Broken.cs", @"C:\fake\Broken.cs", "namespace App; public class Broken { public Widget Value = null!; }"),
+            ("Library.cs", @"C:\fake\Library.cs", "namespace LibA; public class Widget { }"));
+        var project = workspace.CurrentSolution.Projects.Single();
+        var library = Assert.Single(project.Documents, document => document.Name == "Library.cs");
+        var changed = workspace.CurrentSolution.WithDocumentText(
+            library.Id, SourceText.From("namespace LibB; public class Widget { }"));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var oldSession = new FakeSession(workspace.CurrentSolution)
+        {
+            CompilationEntered = entered,
+            CompilationRelease = release
+        };
+        using var newSession = new FakeSession(changed) { Epoch = 2 };
+        var projectId = project.Id.Id.ToString("D");
+        var diagnostic = (await project.GetCompilationAsync())!.GetDiagnostics().Single(d => d.Id == "CS0246");
+        var span = diagnostic.Location.GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var column = span.StartLinePosition.Character + 1;
+        var endLine = span.EndLinePosition.Line + 1;
+        var endColumn = span.EndLinePosition.Character + 1;
+        var service = new DiagnosticFixService();
+        var oldTask = service.ListFixesAsync(
+            oldSession, projectId, "CS0246", @"C:\fake\Broken.cs", line, column, null, null);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var (newList, newError) = await service.ListFixesAsync(
+            newSession, projectId, "CS0246", @"C:\fake\Broken.cs", line, column, null, null);
+        Assert.Null(newError);
+        release.TrySetResult();
+        var (oldList, oldError) = await oldTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(oldError);
+        var oldItem = oldList!.Items.First(item => item.Title.Contains("LibA", StringComparison.Ordinal));
+        var newItem = newList!.Items.First(item => item.Title.Contains("LibB", StringComparison.Ordinal));
+        Assert.Equal(oldItem.FixIndex, newItem.FixIndex);
+        Assert.NotEqual(oldItem.ActionId, newItem.ActionId);
+        var (_, stale) = await service.BuildPreviewAsync(
+            newSession, projectId, "CS0246", @"C:\fake\Broken.cs", line, column, endLine, endColumn,
+            oldItem.FixIndex, oldItem.ActionId);
+        Assert.IsType<FixListEpochMismatchError>(stale);
+        var (_, missing) = await service.BuildPreviewAsync(
+            newSession, projectId, "CS0246", @"C:\fake\Broken.cs", line, column, endLine, endColumn,
+            newItem.FixIndex, null);
+        Assert.IsType<FixListEpochMismatchError>(missing);
+        var (preview, previewError) = await service.BuildPreviewAsync(
+            newSession, projectId, "CS0246", @"C:\fake\Broken.cs", line, column, endLine, endColumn,
+            newItem.FixIndex, newItem.ActionId);
+        Assert.Null(previewError);
+        Assert.Contains(preview!.Documents, document => document.NewText.Contains("LibB", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -133,7 +191,7 @@ public class DiagnosticFixServiceTests
         using var session = new FakeSession(workspace.CurrentSolution);
         var projectId = ProjectIdOf(workspace);
         var (_, error) = await new DiagnosticFixService().BuildPreviewAsync(
-            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, fixIndex: 99);
+            session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null, fixIndex: 99, actionId: null);
         Assert.IsType<FixIndexOutOfRangeError>(error);
     }
 
@@ -152,7 +210,7 @@ public class DiagnosticFixServiceTests
 
         var (_, error) = await service.BuildPreviewAsync(
             session, projectId, "CS0246", @"C:\fake\One.cs", null, null, null, null,
-            withKey.FixIndex, DiagnosticFixScopes.Project);
+            withKey.FixIndex, withKey.ActionId, DiagnosticFixScopes.Project);
         Assert.IsType<FixAllBudgetExceededError>(error);
     }
 
@@ -181,7 +239,7 @@ public class DiagnosticFixServiceTests
 
         var (draft, error) = await service.BuildPreviewAsync(
             session, projectId, "CS0246", @"C:\fake\One.cs", null, null, null, null,
-            withKey.FixIndex, DiagnosticFixScopes.Project);
+            withKey.FixIndex, withKey.ActionId, DiagnosticFixScopes.Project);
         Assert.Null(draft);
         var exceeded = Assert.IsType<FixAllBudgetExceededError>(error);
         Assert.Contains("remaining", exceeded.SuggestedAction, StringComparison.OrdinalIgnoreCase);
@@ -193,7 +251,7 @@ public class DiagnosticFixServiceTests
         using var workspace = CreateMissingUsingWorkspace();
         using var session = new FakeSession(workspace.CurrentSolution);
         var (_, error) = await new DiagnosticFixService().BuildPreviewAsync(
-            session, "missing", "CS0246", null, null, null, null, null, 0);
+            session, "missing", "CS0246", null, null, null, null, null, 0, null);
         Assert.IsType<ProjectNotFoundError>(error);
     }
 
@@ -203,7 +261,7 @@ public class DiagnosticFixServiceTests
         using var workspace = CreateMissingUsingWorkspace();
         using var session = new FakeSession(workspace.CurrentSolution);
         var (_, error) = await new DiagnosticFixService().BuildPreviewAsync(
-            session, ProjectIdOf(workspace), "CS9999", null, null, null, null, null, 0);
+            session, ProjectIdOf(workspace), "CS9999", null, null, null, null, null, 0, null);
         Assert.IsType<DiagnosticNotFoundError>(error);
     }
 
@@ -213,7 +271,7 @@ public class DiagnosticFixServiceTests
         using var workspace = CreateMissingUsingWorkspace();
         using var session = new FakeSession(workspace.CurrentSolution, compilationUnavailable: true);
         var (_, error) = await new DiagnosticFixService().BuildPreviewAsync(
-            session, ProjectIdOf(workspace), "CS0246", @"C:\fake\Broken.cs", null, null, null, null, 0);
+            session, ProjectIdOf(workspace), "CS0246", @"C:\fake\Broken.cs", null, null, null, null, 0, null);
         Assert.IsType<CompilationUnavailableError>(error);
     }
     [Fact]
@@ -230,7 +288,7 @@ public class DiagnosticFixServiceTests
 
         var (draft, error) = await service.BuildPreviewAsync(
             session, projectId, "CS0246", @"C:\fake\Broken.cs", null, null, null, null,
-            withKey.FixIndex, DiagnosticFixScopes.Document);
+            withKey.FixIndex, withKey.ActionId, DiagnosticFixScopes.Document);
         Assert.Null(error);
         Assert.NotNull(draft);
         Assert.Equal(DiagnosticFixScopes.Document, draft!.Scope);
@@ -238,7 +296,7 @@ public class DiagnosticFixServiceTests
     }
 
     [Fact]
-    public async Task build_preview_document_scope_covers_multiple_occurrences_or_signals_leftover()
+    public async Task build_preview_document_scope_fixes_matching_occurrences_and_leaves_unfixable_diagnostic()
     {
         using var workspace = CreateWorkspace(
             @"C:\fake\FixMany.csproj",
@@ -254,6 +312,7 @@ public class DiagnosticFixServiceTests
                 }
                 public class Two
                 {
+                    public DefinitelyMissingTypeFromDocumentFixAll Value = null!;
                     public int Count()
                     {
                         var items = new List<int>();
@@ -267,27 +326,69 @@ public class DiagnosticFixServiceTests
         var project = workspace.CurrentSolution.Projects.Single();
         var compilation = await project.GetCompilationAsync();
         Assert.NotNull(compilation);
-        var hit = compilation.GetDiagnostics().First(d => d.Id == "CS0246");
+        var hit = compilation.GetDiagnostics().First(d => d.Id == "CS0246" &&
+            d.Location.SourceTree!.GetText().ToString(d.Location.SourceSpan).StartsWith("List", StringComparison.Ordinal));
         var span = hit.Location.GetLineSpan();
         var line = span.StartLinePosition.Line + 1;
         var column = span.StartLinePosition.Character + 1;
         var (listed, listError) = await service.ListFixesAsync(
             session, projectId, "CS0246", @"C:\fake\Many.cs", line, column, null, null);
         Assert.Null(listError);
-        var withKey = listed!.Items.First(i => !string.IsNullOrWhiteSpace(i.EquivalenceKey));
+        var withKey = listed!.Items.First(i => !string.IsNullOrWhiteSpace(i.EquivalenceKey)
+            && i.Title.Contains("System.Collections.Generic", StringComparison.Ordinal));
         var (draft, error) = await service.BuildPreviewAsync(
             session, projectId, "CS0246", @"C:\fake\Many.cs", line, column, null, null,
-            withKey.FixIndex, DiagnosticFixScopes.Document);
-        if (error is FixAllBudgetExceededError)
-        {
-            Assert.Contains("remaining", error.Message, StringComparison.OrdinalIgnoreCase);
-            return;
-        }
-
+            withKey.FixIndex, withKey.ActionId, DiagnosticFixScopes.Document);
         Assert.Null(error);
         Assert.NotNull(draft);
         var changed = Assert.Single(draft!.Documents);
-        Assert.NotEqual(changed.OldText, changed.NewText);
+        var document = Assert.Single(project.Documents);
+        var updated = project.Solution.WithDocumentText(document.Id, SourceText.From(changed.NewText));
+        var updatedCompilation = await updated.GetProject(project.Id)!.GetCompilationAsync();
+        var remaining = Assert.Single(updatedCompilation!.GetDiagnostics().Where(d => d.Id == "CS0246"));
+        Assert.Contains("DefinitelyMissingTypeFromDocumentFixAll", remaining.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(32)]
+    [InlineData(33)]
+    public async Task build_preview_document_scope_caps_successful_individual_transformations(int count)
+    {
+        var source = "class C { void M() {\n" +
+            string.Join("\n", Enumerable.Range(0, count).Select(index => $"int unused{index};")) +
+            "\n} }";
+        using var workspace = CreateWorkspace(
+            @"C:\fake\FixCap.csproj", ("Cap.cs", @"C:\fake\Cap.cs", source));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var project = workspace.CurrentSolution.Projects.Single();
+        var compilation = await project.GetCompilationAsync();
+        var diagnostics = compilation!.GetDiagnostics().Where(diagnostic => diagnostic.Id == "CS0168").ToArray();
+        Assert.Equal(count, diagnostics.Length);
+        var span = diagnostics[0].Location.GetLineSpan();
+        var line = span.StartLinePosition.Line + 1;
+        var column = span.StartLinePosition.Character + 1;
+        var service = new DiagnosticFixService();
+        var (listed, listError) = await service.ListFixesAsync(
+            session, ProjectIdOf(workspace), "CS0168", @"C:\fake\Cap.cs", line, column, null, null);
+        Assert.Null(listError);
+        var action = Assert.Single(listed!.Items, item =>
+            (item.EquivalenceKey ?? string.Empty).Contains("Remove", StringComparison.OrdinalIgnoreCase));
+        var (draft, error) = await service.BuildPreviewAsync(
+            session, ProjectIdOf(workspace), "CS0168", @"C:\fake\Cap.cs", line, column, null, null,
+            action.FixIndex, action.ActionId, DiagnosticFixScopes.Document);
+        if (count == 33)
+        {
+            Assert.Null(draft);
+            Assert.IsType<FixAllBudgetExceededError>(error);
+        }
+        else
+        {
+            Assert.Null(error);
+            var document = Assert.Single(project.Documents);
+            var updated = project.Solution.WithDocumentText(document.Id, SourceText.From(Assert.Single(draft!.Documents).NewText));
+            var after = await updated.GetProject(project.Id)!.GetCompilationAsync();
+            Assert.DoesNotContain(after!.GetDiagnostics(), diagnostic => diagnostic.Id == "CS0168");
+        }
     }
 
     [Fact]
@@ -297,7 +398,7 @@ public class DiagnosticFixServiceTests
         using var session = new FakeSession(workspace.CurrentSolution);
         var service = new DiagnosticFixService(languages: new LanguageAdapters([new FakeAdapter(supportsFix: false)]));
         var (_, error) = await service.BuildPreviewAsync(
-            session, ProjectIdOf(workspace), "CS0246", @"C:\fake\Broken.cs", null, null, null, null, 0);
+            session, ProjectIdOf(workspace), "CS0246", @"C:\fake\Broken.cs", null, null, null, null, 0, null);
         Assert.IsType<FixLanguageNotSupportedError>(error);
     }
     private static string ProjectIdOf(AdhocWorkspace workspace) =>
@@ -372,6 +473,10 @@ public class DiagnosticFixServiceTests
 
         public long Epoch { get; set; }
 
+        public TaskCompletionSource? CompilationEntered { get; init; }
+
+        public TaskCompletionSource? CompilationRelease { get; init; }
+
         public Solution Solution { get; }
 
         public FSharpWorkspaceSnapshot FSharpSnapshot { get; }
@@ -380,6 +485,11 @@ public class DiagnosticFixServiceTests
             ProjectId projectId,
             CancellationToken cancellationToken = default)
         {
+            if (CompilationEntered is not null && CompilationRelease is not null)
+            {
+                CompilationEntered.TrySetResult();
+                await CompilationRelease.Task.WaitAsync(cancellationToken);
+            }
             if (_compilationUnavailable)
             {
                 throw new InvalidOperationException("Compilation was null.");

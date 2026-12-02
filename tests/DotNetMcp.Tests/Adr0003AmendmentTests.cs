@@ -26,10 +26,46 @@ public class Adr0003AmendmentTests
     {
         var root = FindRepoRoot();
         var readme = File.ReadAllText(Path.Combine(root, "README.md"));
-        Assert.DoesNotContain("List/scan tools honor a soft time budget", readme, StringComparison.Ordinal);
-        Assert.Contains("project_list_generated_sources", readme, StringComparison.Ordinal);
-        Assert.Contains("project_list_generator_diagnostics", readme, StringComparison.Ordinal);
-        Assert.Contains("symbol_find_implementations", readme, StringComparison.Ordinal);
+        AssertBudgetSection(readme);
+        AssertBudgetSection(readme.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\n", "\r\n", StringComparison.Ordinal));
+        Assert.ThrowsAny<Exception>(() => AssertBudgetSection(readme.Replace(
+            "## Soft budgets and long-running load", "## Removed section", StringComparison.Ordinal)));
+        Assert.ThrowsAny<Exception>(() => AssertBudgetSection(readme.Replace(
+            "These run to completion", "`symbol_members` These run to completion", StringComparison.Ordinal)));
+    }
+
+    private static void AssertBudgetSection(string readme)
+    {
+        readme = readme.Replace("\r\n", "\n", StringComparison.Ordinal);
+        const string heading = "## Soft budgets and long-running load";
+        var start = readme.IndexOf(heading, StringComparison.Ordinal);
+        Assert.True(start >= 0, heading);
+        var end = readme.IndexOf("\n## ", start + heading.Length, StringComparison.Ordinal);
+        Assert.True(end > start);
+        var section = readme[start..end];
+        Assert.DoesNotContain("List/scan tools honor a soft time budget", section, StringComparison.Ordinal);
+        var paragraph = section.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+            .Single(p => p.Contains("These tools stop at the soft budget", StringComparison.Ordinal));
+        var unbudgeted = paragraph.IndexOf("These run to completion", StringComparison.Ordinal);
+        var resolve = paragraph.IndexOf("`symbol_resolve` uses", StringComparison.Ordinal);
+        Assert.True(unbudgeted > 0 && resolve > unbudgeted);
+        var limited = paragraph[..unbudgeted];
+        var unlimited = paragraph[unbudgeted..resolve];
+        foreach (var name in new[] { "project_diagnostics", "xaml_diagnostics", "project_list_dynamic_invocations", "symbol_find_references", "symbol_find_callers" })
+        {
+            Assert.Contains($"`{name}`", limited, StringComparison.Ordinal);
+            Assert.DoesNotContain($"`{name}`", unlimited, StringComparison.Ordinal);
+        }
+        foreach (var name in new[] { "symbol_members", "symbol_type_hierarchy", "symbol_find_implementations", "project_list_generated_sources", "project_list_generator_diagnostics" })
+        {
+            Assert.Contains($"`{name}`", unlimited, StringComparison.Ordinal);
+            Assert.DoesNotContain($"`{name}`", limited, StringComparison.Ordinal);
+        }
+        Assert.Contains("nextCursor", limited, StringComparison.Ordinal);
+        Assert.Contains("resumes", limited, StringComparison.Ordinal);
+        Assert.Contains("SoftBudgetExceeded", paragraph, StringComparison.Ordinal);
+        Assert.Contains("not** a keepalive", paragraph, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()

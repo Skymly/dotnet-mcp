@@ -42,7 +42,8 @@ public sealed class FindHitCache
         ArgumentNullException.ThrowIfNull(byDocument);
         lock (_gate)
         {
-            if (_epoch != epoch)
+            if (_epoch is not null && epoch < _epoch.Value) return;
+            if (_epoch is null || epoch > _epoch.Value)
             {
                 _map.Clear();
                 _epoch = epoch;
@@ -62,7 +63,16 @@ public sealed class FindHitCache
         lock (_gate)
         {
             _map.Clear();
-            _epoch = null;
+        }
+    }
+
+    public void AdvanceTo(long epoch)
+    {
+        lock (_gate)
+        {
+            if (_epoch is not null && epoch <= _epoch.Value) return;
+            _map.Clear();
+            _epoch = epoch;
         }
     }
 }

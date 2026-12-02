@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using DotNetMcp.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
@@ -64,6 +65,9 @@ public sealed class LoadedSolution : IAsyncDisposable
     /// </summary>
     public IReadOnlyDictionary<ProjectId, IReadOnlyList<string>> UnresolvedAnalyzerPaths { get; }
 
+    internal IReadOnlyDictionary<ProjectId, EvaluatedReferenceInputs> EvaluatedReferenceInputs { get; set; } =
+        new Dictionary<ProjectId, EvaluatedReferenceInputs>();
+
     public IReadOnlyCollection<string> TrackedDocumentPaths => _docsByPath.Keys;
 
     public bool TryGetDocumentId(string fullPath, out DocumentId documentId)
@@ -77,7 +81,20 @@ public sealed class LoadedSolution : IAsyncDisposable
 
     public bool TryUpdateDocumentFromText(string fullPath, SourceText text)
     {
-        var updated = Solution;
+        var updated = WithTrackedText(Solution, fullPath, text);
+        if (ReferenceEquals(updated, Solution))
+        {
+            return false;
+        }
+        PublishTextChanges(updated);
+        return true;
+    }
+
+    internal void PublishTextChanges(Solution solution) => Solution = solution;
+
+    internal Solution WithTrackedText(Solution solution, string fullPath, SourceText text)
+    {
+        var updated = solution;
         foreach (var id in GetDocumentIds(fullPath))
         {
             var document = (TextDocument?)updated.GetDocument(id) ?? updated.GetAdditionalDocument(id);
@@ -92,42 +109,22 @@ public sealed class LoadedSolution : IAsyncDisposable
                 : updated.WithAdditionalDocumentText(id, text);
         }
 
-        var changed = !ReferenceEquals(updated, Solution);
-        Solution = updated;
-        return changed;
-    }
-
-    internal bool HasMatchingDocumentText(string fullPath, SourceText text)
-    {
-        if (!TryGetDocumentId(fullPath, out var documentId))
-        {
-            return false;
-        }
-
-        var document = (TextDocument?)Solution.GetDocument(documentId)
-            ?? Solution.GetAdditionalDocument(documentId);
-        if (document is null)
-        {
-            return false;
-        }
-
-        if (!document.TryGetText(out var current))
-        {
-            current = document.GetTextAsync(CancellationToken.None).GetAwaiter().GetResult();
-        }
-
-        return current.ContentEquals(text);
+        return updated;
     }
 
     /// <summary>
     /// Read-only drift scan. Performs disk I/O; do not hold the host gate across this call.
     /// </summary>
-    public IReadOnlyList<DocumentDrift> DetectDrift(IReadOnlyList<string> extraProjectOrSolutionPaths, Func<string, bool>? allowRead = null)
+    public IReadOnlyList<DocumentDrift> DetectDrift(
+        IReadOnlyList<string> extraProjectOrSolutionPaths,
+        Func<string, bool>? allowRead = null,
+        CancellationToken ct = default)
     {
         var drifts = new List<DocumentDrift>();
 
         foreach (var (path, ids) in _docsByPath)
         {
+            ct.ThrowIfCancellationRequested();
             var documentId = ids[^1];
             var document = (TextDocument?)Solution.GetDocument(documentId)
                 ?? Solution.GetAdditionalDocument(documentId);
@@ -159,7 +156,7 @@ public sealed class LoadedSolution : IAsyncDisposable
                 continue;
             }
 
-            var workspaceText = document.GetTextAsync(CancellationToken.None).GetAwaiter().GetResult().ToString();
+            var workspaceText = document.GetTextAsync(ct).GetAwaiter().GetResult().ToString();
             if (!string.Equals(workspaceText, diskText, StringComparison.Ordinal))
             {
                 drifts.Add(new DocumentDrift(path, "ContentMismatch", Repaired: false));
@@ -172,6 +169,7 @@ public sealed class LoadedSolution : IAsyncDisposable
                      .OfType<string>()
                      .Distinct(PathPolicy.Comparer))
         {
+            ct.ThrowIfCancellationRequested();
             if (_docsByPath.ContainsKey(projectPath))
             {
                 continue;
@@ -203,30 +201,37 @@ public sealed class LoadedSolution : IAsyncDisposable
     }
 
     /// <summary>
-    /// Apply source repairs using pre-read disk text. Caller must serialize mutations (host gate).
+    /// Plan source repairs using pre-read disk text without mutating the published solution.
     /// </summary>
-    public IReadOnlyList<DocumentDrift> RepairSourceDrifts(
+    internal (Solution Solution, IReadOnlyList<DocumentDrift> Drifts) PlanSourceRepairs(
         IReadOnlyList<DocumentDrift> detected,
-        IReadOnlyDictionary<string, string> diskTexts)
+        IReadOnlyDictionary<string, string> diskTexts,
+        CancellationToken ct)
     {
         var result = new List<DocumentDrift>(detected.Count);
+        var solution = Solution;
         foreach (var drift in detected)
         {
+            ct.ThrowIfCancellationRequested();
             var normalized = TryNormalize(drift.Path);
             if (drift.Kind == "ContentMismatch"
                 && IsSourceFile(drift.Path)
                 && normalized is not null
-                && diskTexts.TryGetValue(normalized, out var diskText)
-                && TryUpdateDocumentFromText(drift.Path, SourceText.From(diskText)))
+                && diskTexts.TryGetValue(normalized, out var diskText))
             {
-                result.Add(drift with { Kind = "ContentMismatchRepaired", Repaired = true });
-                continue;
+                var updated = WithTrackedText(solution, drift.Path, SourceText.From(diskText));
+                if (!ReferenceEquals(updated, solution))
+                {
+                    solution = updated;
+                    result.Add(drift with { Kind = "ContentMismatchRepaired", Repaired = true });
+                    continue;
+                }
             }
 
             result.Add(drift);
         }
 
-        return result;
+        return (solution, result);
     }
 
     public void RecordProjectFileSnapshots(IEnumerable<string> paths)

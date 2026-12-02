@@ -2,6 +2,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | **日本語**
 
+[![CI](https://github.com/Skymly/dotnet-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Skymly/dotnet-mcp/actions/workflows/ci.yml)
+[![NuGet](https://img.shields.io/nuget/v/Skymly.DotNetMcp?label=NuGet&logo=nuget)](https://www.nuget.org/packages/Skymly.DotNetMcp)
+[![GitHub Release](https://img.shields.io/github/v/release/Skymly/dotnet-mcp?label=Release)](https://github.com/Skymly/dotnet-mcp/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 .NET ワークスペース向けの MCP（Model Context Protocol）サーバーです。コーディングエージェントに対し、**コンパイラレベルの精度**を備えたシンボルナビゲーション、ソースジェネレーター帰属（attribution）、Avalonia/MAUI XAML クエリ、および**制限付き** Workspace Edit サーフェス（名前変更 / 診断修正 / コードリファクタリング）を提供します。汎用ファイルライター、シェル、あるいは LSP プロキシではありません。
 
 NuGet パッケージ ID：**`Skymly.DotNetMcp`**（CLI コマンド：`dnmcp`）。.NET 10 以降が必要です。
@@ -22,7 +27,7 @@ NuGet パッケージ ID：**`Skymly.DotNetMcp`**（CLI コマンド：`dnmcp`�
 - シェル、プロセス、HTTP、またはパッケージダウンロードツール
 - WPF / WinUI XAML
 - F# ソースジェネレーター帰属（F# ハンドルに対する `symbol_attribution` は `GeneratorLanguageNotSupported` を返却）、ジェネレータークエリ、動的呼び出しクエリ、診断修正、またはコードリファクタリング
-- 言語を跨ぐ F# の読み書き — F# ハンドルは定義プロジェクトとその F# 依存プロジェクト（または `entireSolution` 指定時は全 F# プロジェクト）を検索しますが、C#/VB の利用側は名前のみ示され検索されず、C#/VB の依存先を持つ可視な F# シンボルは名前変更できません
+- 言語を跨ぐ F# の読み書き — F# ハンドルは定義プロジェクトとその F# 依存プロジェクト（または `entireSolution` 指定時は全 F# プロジェクト）を検索しますが、C#/VB の利用側は名前のみ示され検索されず、C#/VB の依存先を持つ可視な F# シンボルは名前変更できません。F# プロジェクトが参照する可能性のある C#/VB の可視シンボルも名前を変更できません。プロジェクト出力への参照と、同じプロジェクトに由来する可能性があるアセンブリのコピーも確認します。
 - メソッド抽出 / シグネチャ変更 UI
 - 信頼できないリポジトリの安全なオープン — `workspace_open` は **MSBuild 評価およびプロジェクトのアナライザー／ジェネレーターを実行します**
 
@@ -34,6 +39,7 @@ NuGet パッケージ ID：**`Skymly.DotNetMcp`**（CLI コマンド：`dnmcp`�
 Windows で複数のルートを指定する場合は `;` で区切ります。`DOTNET_MCP_TRUSTED_ROOTS` を設定することも可能です。両方設定された場合、起動時は一方を置き換えるのではなく両者の和集合を使用します。`--roots=path` は `--roots path` と同等であり、空の値は拒否されます。ルート設定が欠落または空の場合は終了コード 1 で終了し、スタックトレースではなく単一の JSON オブジェクト（`error`、`message`、`suggestedAction`）を stderr に出力します。
 
 `Skymly.DotNetMcp` は NuGet に公開されています。推奨インストール方法は `dnx` です。ソースビルドやローカルパックも利用できます。
+MCP Registry 経由でインストールする場合は、信頼するディレクトリの絶対パスを `DOTNET_MCP_TRUSTED_ROOTS` に指定してください。区切り文字は Windows では `;`、Unix では `:` です。
 
 ```bash
 dnx Skymly.DotNetMcp --yes -- --roots /path/to/repo
@@ -82,7 +88,7 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 stdio のみ対応。フレームワーク依存 .NET ツールであり、NativeAOT は不要です。
 
-典型的なエージェントループ：`workspace_open`（即座に返却）→ `ready` になるまで `workspace_status` をポーリング → `symbol_resolve` → ナビゲーション / 帰属。大規模ソリューションでは `.slnf` または単一プロジェクトを推奨します。すでにワークスペースに含まれている `.slnf` エントリ（重複、または先行エントリによって推移的に取り込まれたプロジェクト）はオープン失敗とはせずスキップし、ロード警告に名前を記載します。
+まず `workspace_open` が返すポリシーエラーを確認します。`loading` の間だけ `workspace_status` をポーリングし、`ready` で `symbol_resolve` を呼び出します。`failed` の場合は `error`、`errorCode`、`suggestedAction` を確認します。`cancelled` で停止し、`idle` ではワークスペースを開きます。F# ハンドルでは帰属をスキップし、定義と参照を調べます。大規模ソリューションでは `.slnf` または単一プロジェクトを推奨します。すでにワークスペースに含まれている `.slnf` エントリ（重複、または先行エントリによって推移的に取り込まれたプロジェクト）はオープン失敗とはせずスキップし、ロード警告に名前を記載します。
 
 エージェント向けの導入設定については [`docs/agent-guidance.md`](docs/agent-guidance.md) を参照してください。利用側リポジトリの `AGENTS.md` / `CLAUDE.md` にそのまま貼り付けられるブロック（呼び出しループ、1-based 位置モデル、preview → apply 書き込みルール）が含まれています。サーバー側も initialize 結果の `instructions` に同じ要点を送信し、2 つのコアワークフローを案内する `trace_symbol` / `safe_rename` プロンプトを提供しています。
 
@@ -96,7 +102,7 @@ stdio のみ対応。フレームワーク依存 .NET ツールであり、Nativ
 | Project | `project_diagnostics` · `project_list_generators` · `project_list_generated_sources` · `project_list_generator_diagnostics` · `project_list_dynamic_invocations` |
 | XAML | `xaml_resolve_class` · `xaml_list_xmlns` · `xaml_resolve_name` · `xaml_resolve_binding` · `xaml_diagnostics` |
 
-`diagnostics_list_fixes` と `symbol_list_refactorings` は `epoch` を返します。`fixIndex` と `refactoringIndex` はその `epoch` に対してのみ有効です。`epoch` が進んだ後にプレビューを呼ぶと、別のアクションを選ぶのではなく `FixListEpochMismatch` または `RefactoringListEpochMismatch` で失敗します。
+`diagnostics_list_fixes` と `symbol_list_refactorings` は `epoch` と各行の `actionId` を返します。プレビューにはその行のインデックス（`fixIndex` または `refactoringIndex`）と `actionId` を渡してください。世代または選択した操作が変わると、`FixListEpochMismatch` または `RefactoringListEpochMismatch` が返ります。
 
 コードアクションプロバイダーが例外を投げた場合でも、`diagnostics_preview_fix` と `symbol_preview_refactoring` は `FixApplyFailed` または `RefactoringApplyFailed` を返し、メッセージにプロバイダーがスローした旨を記載します。これは手書き変更を生まない修正とは区別されます。Fix all はその箇所をスキップせず `FixApplyFailed` で停止します。
 
@@ -117,7 +123,7 @@ stdio のみ対応。フレームワーク依存 .NET ツールであり、Nativ
 
 名前変更の書き込みセットは、コンパイラから可視な参照と上記 `Exact` XAML 使用箇所です。メタデータ名文字列（`GetTypeByMetadataName` や `ForAttributeWithMetadataName` の引数など）、コンパイラがバインドしなかった短い属性名、ドキュメント、コメント、PublicAPI リストは書き換えません。これら名前一致のヒットは代わりに `unverifiedMentions` に報告されるため（ドキュメント系ヒットは `includeDocMentions` 指定時のみ）、名前変更がすべて網羅したと仮定する前にリストを確認してください。
 
-位置情報を含むすべての出力は単一の位置モデルを共有します：`line` と `column` は 1-based、列は UTF-16 コード単位で数え（タブは 1 列）、`endColumn` は排他的終端であり、コンパイラが出力する `file(line,col)` 規約と一致します。`start`/`length` はスライス用の UTF-16 オフセットとして残されています。ソース位置を持たない場合（`InMetadata`、`None`）は位置フィールドが省略され、ソース生成ドキュメント内の位置は生成テキスト内の座標になります。あるツールが報告した位置はそのまま次のツールへ渡せます — たとえば `project_diagnostics` 行の `line`/`column`/`endLine`/`endColumn` は `diagnostics_list_fixes` や `diagnostics_preview_fix` のロケーター引数そのままです。
+位置情報を含むすべての出力は単一の位置モデルを共有します：`line` と `column` は 1-based、列は UTF-16 コード単位で数え（タブは 1 列）、`endColumn` は排他的終端であり、コンパイラが出力する `file(line,col)` 規約と一致します。`start`/`length` はスライス用の UTF-16 オフセットとして残されています。ソース位置を持たない場合（`InMetadata`、`None`）は位置フィールドが省略され、ソース生成ドキュメント内の位置は生成テキスト内の座標になります。あるツールが報告した位置はそのまま次のツールへ渡せます — たとえば `project_diagnostics` 行の `line`/`column`/`endLine`/`endColumn` は `diagnostics_list_fixes` や `diagnostics_preview_fix` のロケーター引数そのままです。診断の `start` と `length` は取得時のソーステキストに対するオフセットです。`#line` はこれらの値に影響しません。XAML は CR、LF、CRLF を改行として扱い、ソース位置のない診断ではオフセットを省略します。
 
 `symbol_attribution` は宣言の有無とジェネレーター ID に加えて第 3 の軸を報告します：ルートシンボルおよび各メンバー上の `triggers[]` は、生成メンバーの原因となった手書きコードを示します — コンパイラがバインドした `PartialDefinition` 対応箇所（C# と VB）、`[ObservableProperty]` / `[RelayCommand]` / `[JsonSerializable]` などの `Attribute` 宣言、または XAML 使用インデックスから解決された `XamlElement`（`x:Name` フィールドまたは `x:Class` ドキュメントルート）です。各トリガーは `confidence`（コンパイラバインド済み証拠は `Exact`、一意な名前逆引き規約は `Convention`）、統一位置 4 値、`detail`、およびコードトリガーの場合は `symbol_summary` で再解決できる `handle` を持ちます。手書きシンボルは `triggers: []` を返し、いずれのルールにも一致せず partial 対応箇所も持たない生成メンバーは推測位置ではなく `triggers: []` と `triggerMessage` を返します。
 
@@ -132,7 +138,11 @@ MSBuild が宣言したものの読み込み可能なアセンブリに解決さ
 
 1. **信頼済みルート（Trusted roots）** — すべてのパスは正規化されます（親の再解析ポイントを含む）。解決できないリンクは fail-closed で失敗します。読み込まれたプロジェクトグラフと適用書き込みパスは再チェックされます。`--roots` / `--roots=path` または `DOTNET_MCP_TRUSTED_ROOTS` で設定してください。両方設定すると和集合になります。パス比較は Windows では大文字・小文字を区別せず、Linux と macOS では区別します（既定で大文字・小文字を区別しない macOS ボリュームを含むため、設定したルートと同じ大文字・小文字表記で指定してください）。起動失敗時はスタックトレースではなく stderr に `TrustedRootsConfigurationFailed` を出力します。
 2. **オープンは実行を意味する** — ソリューションの読み込みは MSBuild と参照されているアナライザー / ソースジェネレーターを実行します。信頼できないツリーに対してこのサーバーを使用しないでください。`.slnf` のプロジェクトエントリは MSBuild が開く前に検査されますが、`.sln` / `.slnx` / 単一プロジェクトのグラフは読み込み後に検査されるため、ルート外の `ProjectReference` は拒否前に評価されます。また、xunit v3 などのパッケージがコンパイル時にパッケージキャッシュのソースを注入し、ビルドが元来それらツールチェーンルート上のコードを実行するため、読み込まれたドキュメントやアナライザー参照は NuGet パッケージキャッシュと dotnet インストールディレクトリ配下への解決が許可されます；プロジェクトパスおよび書き込みセット全体には引き続き信頼済みルートが必須です。
+
+    上位ディレクトリから継承される `.editorconfig` と `.globalconfig` も読み取り時の検査対象です。必要な設定ディレクトリを信頼済みルートに個別に追加できます。
 3. **既定は読み取り専用 + 限定書き込み** — 名前変更 / 診断修正 / リファクタリングのプレビュー・適用のみ。汎用の書き込み・コマンド実行・ネットワークツールはありません。BOM がなく有効な UTF-8 でもないドキュメントに対する適用は拒否され、書き込まれません（`SourceEncodingRefused`）。
+
+    書き込み前に同じファイルハンドルで元のバイト列を照合し、エンコーディングと BOM を保持します。スナップショットを公開する前にパスを再検査します。並行更新を検出すると今回の書き込みを取り消します。`WorkspaceEditRollbackIncomplete` が返った場合は、示されたパスを確認し、ワークスペースを開き直して新しいプレビューを作成してください。
 4. **監査** — ローカルプロセスログ（stdio 時は stderr）。ツール名とパスのメタデータのみを記録し、ソース本文は含まず、テレメトリもありません。`DOTNET_MCP_AUDIT=0` で無効化できます。ログ設定は環境変数とサーバー自身のインストールディレクトリからのみ読み込まれ、MCP クライアントがサーバーを起動したディレクトリの `appsettings.json` は読み込まれないため、開いたリポジトリが監査ログの形式変更やサイレント化を行うことはできません。
 
 詳細は [ADR-0004](docs/adr/0004-security-and-path-policy.md) を参照してください。
@@ -151,9 +161,11 @@ MSBuild が宣言したものの読み込み可能なアセンブリに解決さ
 
 ドキュメント範囲の Fix all は最大 32 件まで修正を適用します。プロジェクト範囲の Fix all も固定の適用上限（既定 64 件）で停止します。いずれの適用上限も環境変数ではありません。
 
-`0` はバジェットがすでに消費済みであることを意味します — リストツールは即座に（空の場合もある）切り詰めページと `nextCursor` を返し、プロジェクト Fix all はプレビューに失敗します；`symbol_find_references` と `symbol_find_callers` はカーソルを進めるため現在のドキュメント（さらに `symbol_find_references` は XAML レーン上の現在のプロジェクト）を完了するため、ページに項目が含まれる場合があります；負値や解析不能な値は既定値へフォールバックします。
+`0` を指定すると予算は最初から消費済みとなり、プロジェクト単位の Fix all のプレビューは失敗します。スキャン結果が空のページでも、`nextCursor` があれば同じ予算で続行してください。コンパイルの段階、プロジェクト、ドキュメント、XML 要素、または行内の位置から再開します。開始済みのコンパイルの完了を待つと、ページの予算を超える場合があります。
 
-`workspace_open` は MCP リクエストをブロックしません。MCP Tasks に対応しないクライアントは `workspace_status` をポーリングしてください。`workspace_status.watcher` は `ok`、`lost`、`off` のいずれかで、`lost` はファイル監視に失敗し再起動を試みたことを示します。詳細は `spikes/s3-mcp-long-running/CONCLUSIONS.md` を参照してください。同ノートはスパイク時の `jobId` 形式と `jobId` を持たない製品 DTO を区別しています。
+`project_diagnostics` と `xaml_diagnostics` のカーソルは現在のサーバープロセスでのみ有効です。再起動またはキャッシュからの削除後は最初のページから再開してください。状態が容量を超えると `SoftBudgetExceeded` が返るため、プロジェクトを指定するか XAML ドキュメントの範囲を絞ってください。
+
+`workspace_open` は MCP リクエストをブロックしません。MCP Tasks に対応しないクライアントは `loading` の間だけ `workspace_status` をポーリングしてください。`workspace_status.watcher` は `ok`、`lost`、`off` のいずれかで、`lost` はファイル監視に失敗し再起動を試みたことを示します。詳細は `spikes/s3-mcp-long-running/CONCLUSIONS.md` を参照してください。同ノートはスパイク時の `jobId` 形式と `jobId` を持たない製品 DTO を区別しています。
 
 ## 開発 / CI
 

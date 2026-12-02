@@ -1,5 +1,6 @@
 #pragma warning disable MCPEXP001
 
+using System.Diagnostics;
 using System.Text.Json;
 using ModelContextProtocol;
 using ModelContextProtocol.Extensions.Tasks;
@@ -156,21 +157,74 @@ public class ProtocolSeamTests
         });
         Assert.True(raw.IsTask);
         var taskId = raw.TaskCreated!.TaskId;
-        await Task.Delay(100);
+        await WaitForEventAsync(fx.ObservationLog, "enter");
         await fx.Client.CancelTaskAsync(taskId);
 
         GetTaskResult? terminal = null;
-        for (var i = 0; i < 40; i++)
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
-            await Task.Delay(50);
             terminal = await fx.Client.GetTaskAsync(taskId);
             if (terminal is CancelledTaskResult or FailedTaskResult or CompletedTaskResult)
             {
                 break;
             }
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), "Task never reached a terminal state");
+            await Task.Delay(20);
         }
 
         Assert.IsType<CancelledTaskResult>(terminal);
+        await WaitForEventAsync(fx.ObservationLog, "cancelled");
+        var events = fx.ObservationLog.Snapshot().Where(e => e.Category == "sleep_long").ToArray();
+        Assert.Single(events, e => e.Message == "enter");
+        Assert.Single(events, e => e.Message == "cancelled");
+        Assert.DoesNotContain(events, e => e.Message == "completed");
+    }
+
+    private static async Task WaitForEventAsync(ObservationLog log, string message)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!log.Snapshot().Any(e => e.Category == "sleep_long" && e.Message == message))
+        {
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"Handler never observed {message}");
+            await Task.Delay(20);
+        }
+    }
+
+    [Fact]
+    public async Task Page_size_limit_reports_page_size_until_complete()
+    {
+        await using var fx = new InProcessMcpFixture();
+        var items = new List<string>();
+        string? cursor = null;
+        for (var pageNumber = 0; pageNumber < 3; pageNumber++)
+        {
+            var page = InProcessMcpFixture.Deserialize<SoftBudgetPageDto>(
+                await fx.Client.CallToolAsync("soft_budget_page", new Dictionary<string, object?>
+                {
+                    ["cursor"] = cursor,
+                    ["pageSize"] = 1,
+                    ["totalItems"] = 3,
+                    ["budgetMs"] = 100,
+                    ["itemCostMs"] = 1
+                }));
+            items.AddRange(page.Items);
+            if (pageNumber < 2)
+            {
+                Assert.True(page.Truncated);
+                Assert.Equal("Page size reached after 1 item(s). Pass nextCursor to continue; do not retry from scratch.", page.Message);
+                Assert.False(string.IsNullOrEmpty(page.NextCursor));
+            }
+            else
+            {
+                Assert.False(page.Truncated);
+                Assert.Equal("Returned 1 item(s); complete.", page.Message);
+                Assert.Null(page.NextCursor);
+            }
+            cursor = page.NextCursor;
+        }
+
+        Assert.Equal(new[] { "item-0", "item-1", "item-2" }, items);
     }
 
     [Fact]
@@ -187,7 +241,8 @@ public class ProtocolSeamTests
             }));
         Assert.True(page1.Truncated);
         Assert.False(string.IsNullOrEmpty(page1.NextCursor));
-        Assert.Contains("nextCursor", page1.Message);
+        Assert.Equal("Soft budget reached after 2 item(s). Pass nextCursor to continue; do not retry from scratch.", page1.Message);
+        Assert.Equal(new[] { "item-0", "item-1" }, page1.Items);
 
         var page2 = InProcessMcpFixture.Deserialize<SoftBudgetPageDto>(
             await fx.Client.CallToolAsync("soft_budget_page", new Dictionary<string, object?>
@@ -198,8 +253,7 @@ public class ProtocolSeamTests
                 ["totalItems"] = 100
             }));
         Assert.NotEmpty(page2.Items);
-        Assert.StartsWith("item-", page2.Items[0]);
-        Assert.NotEqual(page1.Items[0], page2.Items[0]);
+        Assert.Equal("item-2", page2.Items[0]);
     }
 
     [Fact]

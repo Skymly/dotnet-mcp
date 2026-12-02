@@ -93,7 +93,7 @@ public class IdenticalDocumentTextSeamTests
             var held = fx.WorkspaceEdit.Preview(new WorkspaceEditDraft(
                 WorkspaceEditKind.RenamePreview,
                 [new WorkspaceEditDocument(path, text, text)],
-                []));
+                []), typed.Epoch);
             Assert.False(held.Failed, held.Error?.Message);
 
             var applied = fx.WorkspaceEdit.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview);

@@ -1,6 +1,6 @@
 # Spike S9 结论：源生成器触发点回溯
 
-验证环境：Roslyn **5.9.0**（与仓库 Directory.Packages.props 一致）、MSBuildWorkspace + `Microsoft.Build.Locator` 1.9.1、**CommunityToolkit.Mvvm 8.4.2**、.NET 10 SDK 10.0.303（内置 STJ / Regex / Interop 生成器）、Windows。测试：`dotnet test src` 于本目录（**23/23 通过**）。Fixture：`fixtures/ToolkitApp`（net10.0，引用 CommunityToolkit.Mvvm 8.4.2；STJ/Regex 生成器由框架 ref pack 自动提供）。
+验证环境：Roslyn **5.9.0**（与仓库 Directory.Packages.props 一致）、MSBuildWorkspace + `Microsoft.Build.Locator` 1.9.1、**CommunityToolkit.Mvvm 8.4.2**、.NET 10 SDK 10.0.303（内置 STJ / Regex / Interop 生成器）、Windows。历史测试：`dotnet test src` 于本目录（**23/23 通过**）；本次 Q1 10/10、Q3 属性验证 1/1。Fixture：`fixtures/ToolkitApp`（net10.0，引用 CommunityToolkit.Mvvm 8.4.2；STJ/Regex 生成器由框架 ref pack 自动提供）。
 
 ## 总览
 
@@ -8,7 +8,7 @@
 |------|------|--------|
 | Q1 通用 partial 配对 | `IMethodSymbol`/`IPropertySymbol`/`IEventSymbol` 的 `PartialDefinitionPart`/`PartialImplementationPart` 在 Roslyn 5.9 全部可用且**双向链接**；`GetMembers` 对每个 partial 对只呈现**定义部**这一个符号 | **Exact**（编译器绑定的符号关系，非命名猜测） |
 | Q2 CommunityToolkit.Mvvm | `[ObservableProperty]` 字段→属性命名规则实测（`_`/`m_` 前缀剥除+首字母大写）；partial 属性走 Q1 配对；`OnXxx*` 回调是**生成侧 partial 方法定义**（每回调两个重载）；`[RelayCommand]` 剥 `On` 前缀与 `Async` 后缀 | 命名逆查 **Convention**（需特性消歧）；partial 对 **Exact** |
-| Q3 System.Text.Json | 生成成员写在同名 partial 类里、本身**不是** partial 成员；触发点 = 手写声明上的 `[JsonSerializable]` 特性，`GetAttributes().ApplicationSyntaxReference` 直接命中特性语法节点 | **Exact** |
+| Q3 System.Text.Json | 生成成员写在同名 partial 类里；实测生成属性不是 partial 属性。触发点 = 手写声明上的 `[JsonSerializable]` 特性，`GetAttributes().ApplicationSyntaxReference` 直接命中特性语法节点 | **Exact** |
 | Q4 XAML | MAUI `XamlGenerator` / Avalonia `NameGenerator` 同形：hint 名含 XAML 文件名，字段名 == `x:Name` 值 | **Convention**，文档级可 Exact；**未实测**（机制证据来自 S1/S5） |
 | Q5 身份键 | `Assembly::Type` 对真实包稳定匹配且 fixture 内唯一；**版本必须剔除**（toolkit AssemblyVersion 钉在 8.4.0.0≠包 8.4.2；STJ 10.0.14.37416≠pack 10.0.11；同 (Asm,Type) 在 9.0.21 pack 中为 9.0.15.404） | 规则键 = `(AssemblyName, TypeFullName)` |
 
@@ -23,10 +23,10 @@
 Roslyn 5.9.0 下三类成员符号都有 `PartialDefinitionPart` / `PartialImplementationPart`，**双向可用**：
 
 - **C# 方法**（`CSharp_PartialMethod_TwoParts_LinkBothDirections`）：定义符号 `PartialDefinitionPart=null`、`PartialImplementationPart=impl`、`IsPartialDefinition=True`；实现符号反之。非 partial 成员两个属性均 `null`（`CSharp_NonPartialMember_BothPropertiesNull`）；仅有定义的 partial 方法 `PartialImplementationPart=null`（`CSharp_PartialMethod_DefinitionOnly_HasNullImplementation`）。
-- **C# 属性**（C# 13 partial 属性，`CSharp_PartialProperty_LinksBothDirections`）：同上形状，`IPropertySymbol` 无 `IsPartialDefinition`，用"`PartialDefinitionPart` 为空即定义部"判别。
+- **C# 属性**（C# 13 partial 属性，`CSharp_PartialProperty_LinksBothDirections`）：同上形状，`IPropertySymbol.IsPartialDefinition` 对定义部为 true、实现部为 false；普通非 partial 属性也可有 `PartialDefinitionPart=null`，因此仅凭该属性为空不能判为 partial 定义。
 - **C# 14 事件/构造器**（`CSharp14_PartialEvent_LinksBothDirections`、`CSharp14_PartialConstructor_LinksBothDirections`）：`IEventSymbol` 的同两个 API 已可用；partial 构造器复用 `IMethodSymbol` 的 API（`MethodKind=Constructor`）。需 LangVersion≥14（net10 默认满足；属性需 ≥13）。
 - **VB partial 方法**（`VB_PartialMethod_LinksBothDirections`）：`Partial Private Sub M()`（定义）↔ `Private Sub M()`（实现），同一 API 同样双向。
-- **关键行为**：`INamedTypeSymbol.GetMembers` 对 partial 对只返回**一个**符号——**定义部**（`DeclRefs=1`、`IsPartialDefinition=True`、`ImplPart=set`）。含义：按名查到的成员恒为定义部；若定义在生成树（如 toolkit 回调），呈现给产品的符号就带 SourceGenerator Origin，须沿 `PartialImplementationPart` 回手写实现。
+- **关键行为**：`INamedTypeSymbol.GetMembers` 对 partial 对只返回**一个**符号——**定义部**（`DeclRefs=1`、`IsPartialDefinition=True`、`ImplPart=set`）。按名查到的该 partial 对成员是定义部；普通成员不能仅由此判成 partial 定义。若定义在生成树（如 toolkit 回调），呈现给产品的符号就带 SourceGenerator Origin，须沿 `PartialImplementationPart` 回手写实现。
 - **生成↔手写两方向实测**：内存驱动器 `EmitPartialImplementationGenerator` 生成实现部 → `PartialDefinitionPart` 落回 `hand.cs`（`Generated_ImplementationPart_ResolvesToHandwrittenDefinition`）；`EmitPartialDefinitionGenerator` 生成定义部 → `PartialImplementationPart` 落回手写实现（`Generated_DefinitionPart_ResolvesToHandwrittenImplementation`）。
 - **导航规则**（`Navigation_Rule_FromAnyPart_ToDefinition`）：`symbol.PartialDefinitionPart ?? symbol` 从任一部件得到定义声明。
 - **坑**：自建 driver 时 `parseOptions` 必须与 compilation 语言版本一致，否则 `AddSyntaxTrees` 抛"不一致的语言版本"。
@@ -59,7 +59,7 @@ Fixture `AnalyzerReferences` 实测枚举到 **7 个 toolkit 生成器**（`Enum
 net10.0 无需包引用，ref pack 自带 `System.Text.Json.SourceGeneration.JsonSourceGenerator`。
 
 - `AppJsonContext` 实测 **7 个 `DeclaringSyntaxReferences`（1 手写 + 6 生成）**，29 个生成成员（`Default`、`Poco`、`GetTypeInfo`、`Create_*` 等）全部在 `JsonSourceGenerator` 的生成树中（`JsonContext_Generated_Members_Live_In_Generated_Trees`）。
-- 生成成员**不是** partial 成员（`PartialDefinitionPart=null` 全数成立）→ 成员级 Q1 配对不适用。
+- 实测生成属性均非 partial（`IsPartialDefinition=false`，且两个配对属性均为 null）→ 这些属性的成员级 Q1 配对不适用；不能只凭 `PartialDefinitionPart=null` 推断非 partial。
 - 触发点 = 手写 partial 类声明上的 `[JsonSerializable]`：`context.GetAttributes()` 跨声明合并 → `ApplicationSyntaxReference.GetSyntax()` 返回**特性语法节点本身**（`JsonSerializable(typeof(Poco))` @ JsonContext.cs `[165..195)`，`JsonSerializable_Attribute_Resolves_To_Handwritten_Declaration`）。**Exact**，且定位到特性级而非仅类级。
 
 ### Q4 — XAML（**未实测**，机制结论基于 S1/S5 实测证据）

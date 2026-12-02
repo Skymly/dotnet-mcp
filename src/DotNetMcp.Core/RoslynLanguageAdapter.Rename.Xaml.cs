@@ -10,7 +10,7 @@ public sealed partial class RoslynLanguageAdapter
     /// <summary>
     /// XAML half of a rename preview (ADR-0005 Amendment 1, ADR-0006): every
     /// <see cref="XamlUsageConfidence.Exact"/> usage point whose
-    /// <see cref="XamlUsagePoint.SymbolKey"/> matches the renamed symbol
+    /// definition handle matches the renamed symbol
     /// becomes a text edit inside its registered AdditionalDocument;
     /// <see cref="XamlUsageConfidence.Unverified"/> name matches are reported,
     /// never written. Rename is solution-wide, so usages are collected from
@@ -21,6 +21,7 @@ public sealed partial class RoslynLanguageAdapter
     /// </summary>
     private async Task<XamlRenameEdits> CollectXamlRenameAsync(
         IWorkspaceSession session,
+        string handle,
         ISymbol symbol,
         string newName,
         IXamlUsageSource? xamlSource,
@@ -32,8 +33,8 @@ public sealed partial class RoslynLanguageAdapter
         }
 
         var normalized = NormalizePositionSymbol(symbol);
-        var targetKey = SymbolKey(normalized);
         var oldName = normalized.Name;
+        var target = XamlTargetFor(session, handle, normalized, cancellationToken);
 
         // Shared or linked XAML documents are indexed once per project that
         // sees them; collapse to one usage like CollectXamlReferenceHitsAsync.
@@ -47,7 +48,7 @@ public sealed partial class RoslynLanguageAdapter
                 .ConfigureAwait(false);
             foreach (var usage in usages)
             {
-                if (!string.Equals(usage.SymbolKey, targetKey, StringComparison.Ordinal))
+                if (!target.Matches(usage))
                 {
                     continue;
                 }
@@ -155,18 +156,22 @@ public sealed partial class RoslynLanguageAdapter
     private static async Task<bool> HasMatchingXNameUsageAsync(
         IWorkspaceSession session,
         Project project,
-        ISymbol field,
+        string handle,
         IXamlUsageSource xamlSource,
         CancellationToken cancellationToken)
     {
-        var targetKey = SymbolKey(NormalizePositionSymbol(field));
+        if (!SymbolHandle.TryParse(handle, out var parsed, out _))
+        {
+            return false;
+        }
+        var canonicalHandle = parsed!.Format();
         var usages = await xamlSource
             .GetUsagesAsync(session, project.Id.Id.ToString("D"), cancellationToken)
             .ConfigureAwait(false);
         return usages.Any(usage =>
             usage.Kind == XamlUsageKind.XName &&
             usage.Confidence == XamlUsageConfidence.Exact &&
-            string.Equals(usage.SymbolKey, targetKey, StringComparison.Ordinal));
+            string.Equals(usage.Handle, canonicalHandle, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -193,7 +198,7 @@ public sealed partial class RoslynLanguageAdapter
                 "Pass a different identifier as newName."));
         }
 
-        var xaml = await CollectXamlRenameAsync(session, field, newName, xamlSource, cancellationToken)
+        var xaml = await CollectXamlRenameAsync(session, handle, field, newName, xamlSource, cancellationToken)
             .ConfigureAwait(false);
         var sourceSlices = await CollectHandwrittenReferenceSlicesAsync(
                 session, field, newName, cancellationToken)

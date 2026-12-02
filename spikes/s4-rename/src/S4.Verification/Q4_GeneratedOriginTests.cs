@@ -18,7 +18,7 @@ public sealed class Q4_GeneratedOriginTests
         {
             var loaded = RenameWorkspace.LoadGeneratedHost(dir);
             var session = new WorkspaceSession(loaded, epoch: 1);
-            var symbols = new SymbolQueryService(new GeneratorQueryService());
+            var symbols = new RoslynLanguageAdapter(new GeneratorQueryService());
 
             var generated = await symbols.ResolveByNameAsync(session, "SampleApp.Generated.CustomMarker");
             Assert.NotNull(generated.Success);

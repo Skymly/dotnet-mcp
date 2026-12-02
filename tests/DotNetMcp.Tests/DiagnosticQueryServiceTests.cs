@@ -6,6 +6,115 @@ namespace DotNetMcp.Tests;
 public class DiagnosticQueryServiceTests
 {
     [Fact]
+    public async Task batch_reports_capacity_error_instead_of_issuing_unusable_cursor()
+    {
+        using var workspace = CreateWorkspace();
+        var project = workspace.CurrentSolution.Projects.Single();
+        var projectId = project.Id.Id.ToString("D");
+        var items = new List<DiagnosticItem>
+        {
+            new("CS1001", "Error", "first", @"C:\a.cs", 1, 1, 1, 2, projectId),
+            new("CS1002", "Error", "second", @"C:\a.cs", 2, 1, 2, 2, projectId)
+        };
+        var fake = new FakeAdapter
+        {
+            PagesByProject = { [projectId] = items },
+            UnresolvedAnalyzersByProject = { [projectId] = [new string('a', 5000)] }
+        };
+        var codec = new ScanCursorCodec(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), maxBytes: 9000);
+        var service = new DiagnosticQueryService(null, new LanguageAdapters([fake]), codec);
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var (success, error) = await service.GetProjectDiagnosticsAsync(session, "", limit: 1);
+        Assert.Null(success);
+        var capacity = Assert.IsType<SoftBudgetExceededError>(error);
+        Assert.Equal(SymbolQueryErrorCodes.SoftBudgetExceeded, capacity.Code);
+        Assert.Contains("capacity", capacity.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("projectId", capacity.SuggestedAction, StringComparison.Ordinal);
+        Assert.DoesNotContain("retry", capacity.SuggestedAction, StringComparison.OrdinalIgnoreCase);
+
+        var (complete, completeError) = await service.GetProjectDiagnosticsAsync(session, "", limit: 100);
+        Assert.Null(completeError);
+        Assert.Equal(items, complete!.Page.Items);
+        Assert.False(complete.Page.Truncated);
+        Assert.Null(complete.Page.NextCursor);
+    }
+
+    [Fact]
+    public async Task batch_carries_full_project_degraded_metadata_across_child_pages()
+    {
+        using var workspace = CreateTwoProjectWorkspace();
+        var projects = workspace.CurrentSolution.Projects.ToArray();
+        var first = projects[0].Id.Id.ToString("D");
+        var second = projects[1].Id.Id.ToString("D");
+        var fake = new FakeAdapter
+        {
+            PagesByProject =
+            {
+                [first] =
+                [
+                    new DiagnosticItem("CS0006", "Error", "missing", @"C:\a.cs", 1, 1, 1, 2, first),
+                    new DiagnosticItem("CS0012", "Error", "missing", @"C:\a.cs", 2, 1, 2, 2, first),
+                ],
+                [second] = [new DiagnosticItem("CS0246", "Error", "typo", @"C:\b.cs", 1, 1, 1, 2, second)],
+            },
+            UnmaterializedByProject = { [first] = [@"C:\missing.csproj"] },
+            UnresolvedAnalyzersByProject = { [first] = [@"C:\missing.dll"] },
+        };
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var service = new DiagnosticQueryService(languages: new LanguageAdapters([fake]));
+        string? cursor = null;
+        var count = 0;
+        for (var i = 0; i < 8; i++)
+        {
+            var (result, error) = await service.GetProjectDiagnosticsAsync(session, "", limit: 1, cursor: cursor);
+            Assert.Null(error);
+            Assert.True(result!.Degraded);
+            Assert.Equal(2, result.MissingMetadataDiagnosticCount);
+            Assert.Equal(@"C:\missing.csproj", Assert.Single(result.UnmaterializedReferences));
+            Assert.Equal(@"C:\missing.dll", Assert.Single(result.UnresolvedAnalyzers));
+            count += result.Page.Items.Count;
+            cursor = result.Page.NextCursor;
+            if (!result.Page.Truncated) break;
+            Assert.NotNull(cursor);
+        }
+        Assert.Null(cursor);
+        Assert.Equal(3, count);
+    }
+
+    [Fact]
+    public async Task batch_zero_budget_pages_preserve_each_project_and_advance()
+    {
+        using var workspace = CreateTwoProjectWorkspace();
+        var projects = workspace.CurrentSolution.Projects.ToArray();
+        var firstId = projects[0].Id.Id.ToString("D");
+        var secondId = projects[1].Id.Id.ToString("D");
+        var expected = new[]
+        {
+            new DiagnosticItem("CS1001", "Error", "first", @"C:\a.cs", 2, 3, 2, 4, firstId),
+            new DiagnosticItem("CS1002", "Warning", "second", @"C:\b.cs", 4, 5, 4, 6, secondId),
+        };
+        var fake = new FakeAdapter { PagesByProject = { [firstId] = [expected[0]], [secondId] = [expected[1]] } };
+        var service = new DiagnosticQueryService(languages: new LanguageAdapters([fake]));
+        using var session = new FakeSession(workspace.CurrentSolution);
+        var actual = new List<DiagnosticItem>();
+        var cursors = new HashSet<string>();
+        string? cursor = null;
+        for (var i = 0; i < 8; i++)
+        {
+            var (result, error) = await service.GetProjectDiagnosticsAsync(session, "", limit: 1, cursor: cursor,
+                softBudget: TimeSpan.Zero);
+            Assert.Null(error);
+            actual.AddRange(result!.Page.Items);
+            cursor = result.Page.NextCursor;
+            if (!result.Page.Truncated) break;
+            Assert.NotNull(cursor);
+            Assert.True(cursors.Add(cursor), "The batch cursor did not advance.");
+        }
+        Assert.Null(cursor);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
     public async Task get_project_diagnostics_forwards_page_from_owning_adapter()
     {
         using var workspace = CreateWorkspace();
@@ -46,7 +155,7 @@ public class DiagnosticQueryServiceTests
             PagesByProject =
             {
                 [projects[0].Id.Id.ToString("D")] = Enumerable.Range(0, 130)
-                    .Select(i => new DiagnosticItem("CS0000", "Warning", $"w{i}", @"C:.cs", i + 1, 1, i + 1, 2, projects[0].Id.Id.ToString("D")))
+                    .Select(i => new DiagnosticItem("CS0000", "Warning", $"w{i}", @"C:\a.cs", i + 1, 1, i + 1, 2, projects[0].Id.Id.ToString("D")))
                     .ToList(),
             },
             ErrorsByProject =
@@ -80,10 +189,14 @@ public class DiagnosticQueryServiceTests
         }
 
         Assert.NotNull(last);
-        Assert.Contains(all, i => i.Id == "CS0000");
-        Assert.Contains(all, i => i.Error == SymbolQueryErrorCodes.CompilationUnavailable && i.Severity != "Error");
-        Assert.DoesNotContain(all, i => i.Id == SymbolQueryErrorCodes.CompilationUnavailable);
-        Assert.True(all.Count >= 131, $"count={all.Count}");
+        var expected = fake.PagesByProject[projects[0].Id.Id.ToString("D")].ToList();
+        expected.Add(new DiagnosticItem("", "", $"Project '{projects[1].Name}' diagnostics failed: compile missing",
+            projects[1].FilePath, null, null, null, null, projects[1].Id.Id.ToString("D"),
+            SymbolQueryErrorCodes.CompilationUnavailable, "retry"));
+        Assert.Equal(expected, all);
+        var altered = all.ToList();
+        altered[^2] = altered[0];
+        Assert.False(expected.SequenceEqual(altered));
         Assert.Contains("failed", last!.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(fake.Cursors, c => c is not null);
     }

@@ -1,6 +1,6 @@
 # Spike S4 结论：rename preview / apply 技术路线
 
-验证环境：Roslyn **5.6.0**、AdhocWorkspace + 产品 `WorkspaceHost` / `WriteSuppression` / `SymbolQueryService`、Windows。.NET 10。测试：`dotnet test` 于本目录（11/11 通过）。
+历史验证环境：Roslyn **5.6.0**、AdhocWorkspace + 当时产品接口、Windows、.NET 10（11/11）。当前 S4 引用产品并使用其传递的 Roslyn 版本及 `RoslynLanguageAdapter`，不再固定 5.6.0；历史数字不因此重算。
 
 ## 总览推荐
 
@@ -50,6 +50,8 @@
 
 Spike 内推荐合同（`RenameApplyHost`）：preview 绑 Epoch=1；apply 抑制 + 写盘 + `TryUpdateDocumentFromText` + Epoch **1 → 2**。磁盘与新会话文本一致。二次 apply 同一 previewId → `unknown_preview`。
 
+手动 watcher 测试显式送达两条路径：抑制期批次不额外推进 Epoch，随后 guard 外再次送达则再推进一次。这是手动回调证据，不证明操作系统实际 FSW 通知的送达时机。
+
 **产品缺口**：`WorkspaceHost` 只有 FSW/`ApplyChangedPaths`/`CheckDrift` 会推进 Epoch。#87 需要公开的 apply 入口（回填 + 主动 +1）。**不要**「写盘后靠 CheckDrift」——语义是 drift-repair，且 apply 期间若有人拿着旧 session，看起来像外部抖动。
 
 ### Q3 — Handle identity after rename
@@ -83,9 +85,9 @@ Apply 之后用现有 `SymbolQueryService.GetSummaryAsync`：
 
 `RenameApp` 两文件、预热 compilation 后 5 次 preview：
 
-见 [`data/rename-cost.json`](data/rename-cost.json)。中位数约 **3–19 ms**；同进程第一次调用可到 **~800 ms**（JIT / Renamer 首次）。文档数恒为 2。
+历史 [`data/rename-cost.json`](data/rename-cost.json) 的中位数为 **2.6971 ms**，旧计时在 `RenameSymbolAsync` 返回后停止，不含差异计算和文本读取。2026-12-01 Windows、SDK 10.0.303、当前产品的 Roslyn 5.9.0 [新样本](data/audit-rerun-full-preview-20261201.json) 按运行顺序保留 5 次测量：完整 preview 包含 `GetChanges`、两份文档的新旧全文读取及切片构造，中位数 **3.0755 ms**，首次 **750.5706 ms**。两次口径不同，不可直接作为性能变化百分比。
 
-**产品含义**：C# rename preview **单次完成**，不要做成软预算分页。5s 作用域查询预算当硬顶足够。大解决方案再观测；本 spike 没有证据表明需要 Soft budget。
+该两文件样本能单次完成；它不能证明 5 s 是大解决方案的安全上界。
 
 ---
 

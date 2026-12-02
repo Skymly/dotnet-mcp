@@ -16,7 +16,7 @@ public static class Program
         {
             Console.Error.WriteLine("Usage: S3.Harness <scenario>");
             Console.Error.WriteLine("  scenarios: manual | tasks | timeout | progress | concurrent | cancel | soft-budget | all");
-            Console.Error.WriteLine("  stdio <timeout-60|timeout-short|progress-60|manual|tasks|list> [serverDll]");
+            Console.Error.WriteLine("  stdio <timeout-60|timeout-short|no-caller-deadline|progress-60|manual|tasks|list> [serverDll]");
             return 2;
         }
 

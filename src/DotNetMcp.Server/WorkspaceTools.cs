@@ -111,7 +111,7 @@ public sealed class WorkspaceTools
 
         var result = new WorkspaceListProjectsResultDto
         {
-            Projects = ProjectSummary.FromSolution(session.Solution)
+            Projects = ProjectSummary.FromSolution(session.Solution, session.EvaluatedReferences)
         };
         return McpToolEnvelope.OkResult(result);
     }
@@ -130,8 +130,6 @@ public sealed class WorkspaceTools
             return notReady!;
         }
 
-        return McpToolEnvelope.OkResult(_workspaceHost.CheckDrift());
+        return McpToolEnvelope.OkResult(_workspaceHost.CheckDrift(cancellationToken));
     }
 }
-
-

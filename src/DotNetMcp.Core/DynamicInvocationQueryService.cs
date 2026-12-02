@@ -41,10 +41,48 @@ public sealed class DynamicInvocationQueryService
         var pageLimit = limit is null or < 1
             ? LanguageAdapters.DefaultMemberPageLimit
             : Math.Min(limit.Value, LanguageAdapters.MaxMemberPageLimit);
+        const string tool = "project_list_dynamic_invocations";
+        if (!SoftBudgetPage.TryReadFindRefs(cursor, epoch, false, tool, projectId,
+                out var docIndex, out var rowOffset, out var stage, out var cursorError))
+            return (null, cursorError);
+        var documents = project.Documents.ToArray();
+        if (docIndex > documents.Length || (docIndex == documents.Length && rowOffset != 0) ||
+            stage > 2 || (cursor is not null && stage == 0))
+            return (null, SoftBudgetPage.PastEnd(tool, "the dynamic invocation scan"));
+        var budget = softBudget ?? _softBudgets.SingleProjectCompile;
+        var clock = Stopwatch.StartNew();
         Compilation compilation;
         try
         {
-            compilation = await session.GetCompilationAsync(project.Id, cancellationToken).ConfigureAwait(false);
+            var pending = session.GetCompilationAsync(project.Id, cancellationToken);
+            if (cursor is null || stage == 2)
+            {
+                var remaining = budget - clock.Elapsed;
+                if (remaining <= TimeSpan.Zero && (cursor is null || !pending.IsCompletedSuccessfully))
+                {
+                    ObserveFault(pending);
+                    return (SoftBudgetPage.Finish<DynamicInvocationItem>([], true, true,
+                        () => FindRefsPageCursor.Encode(epoch, false, docIndex, rowOffset, tool, projectId, stage: 1),
+                        tool, ""), null);
+                }
+                try
+                {
+                    compilation = pending.IsCompletedSuccessfully
+                        ? await pending.ConfigureAwait(false)
+                        : await pending.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    ObserveFault(pending);
+                    return (SoftBudgetPage.Finish<DynamicInvocationItem>([], true, true,
+                        () => FindRefsPageCursor.Encode(epoch, false, docIndex, rowOffset, tool, projectId, stage: 1),
+                        tool, ""), null);
+                }
+            }
+            else
+            {
+                compilation = await pending.ConfigureAwait(false);
+            }
         }
         catch (InvalidOperationException ex)
         {
@@ -53,24 +91,21 @@ public sealed class DynamicInvocationQueryService
                 "Retry project_list_dynamic_invocations; if it keeps failing, call workspace_list_projects and confirm the projectId."));
         }
 
-        var budget = softBudget ?? _softBudgets.SingleProjectCompile;
-        var clock = Stopwatch.StartNew();
         var items = new List<DynamicInvocationItem>();
         var projectIdString = project.Id.Id.ToString("D");
-        var stoppedEarly = false;
-
-        foreach (var document in project.Documents)
+        var processedUnit = false;
+        while (docIndex < documents.Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (clock.Elapsed >= budget)
-            {
-                stoppedEarly = true;
-                break;
-            }
+            if (processedUnit && clock.Elapsed >= budget) break;
 
+            var document = documents[docIndex];
             var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
             if (tree is null)
             {
+                if (rowOffset != 0) return (null, SoftBudgetPage.PastEnd(tool, "the dynamic invocation document"));
+                docIndex++;
+                processedUnit = true;
                 continue;
             }
 
@@ -80,29 +115,25 @@ public sealed class DynamicInvocationQueryService
             var ops = operation is null
                 ? root.DescendantNodes().Select(n => model.GetOperation(n, cancellationToken)).Where(o => o is not null)
                 : operation.DescendantsAndSelf();
-
+            var documentItems = new List<DynamicInvocationItem>();
             foreach (var op in ops!)
             {
-                if (clock.Elapsed >= budget)
-                {
-                    stoppedEarly = true;
-                    break;
-                }
-
+                cancellationToken.ThrowIfCancellationRequested();
                 switch (op)
                 {
                     case IDynamicInvocationOperation invoke:
-                        items.Add(ToItem(
+                        documentItems.Add(ToItem(
                             "Invocation",
                             document.FilePath,
                             tree,
                             invoke.Syntax.Span,
                             projectIdString,
-                            StaticType(invoke.Operation),
+                            StaticType(invoke.Operation is IDynamicMemberReferenceOperation target
+                                ? target.Instance : invoke.Operation),
                             invoke.Arguments.Select(a => StaticType(a is IArgumentOperation arg ? arg.Value : a)).ToArray()));
                         break;
                     case IDynamicMemberReferenceOperation member:
-                        items.Add(ToItem(
+                        documentItems.Add(ToItem(
                             "Member",
                             document.FilePath,
                             tree,
@@ -112,7 +143,7 @@ public sealed class DynamicInvocationQueryService
                             []));
                         break;
                     case IDynamicIndexerAccessOperation indexer:
-                        items.Add(ToItem(
+                        documentItems.Add(ToItem(
                             "Indexer",
                             document.FilePath,
                             tree,
@@ -123,26 +154,35 @@ public sealed class DynamicInvocationQueryService
                         break;
                 }
             }
-
-            if (stoppedEarly)
+            var unique = documentItems.DistinctBy(i => (i.Kind, i.Start, i.Length)).ToArray();
+            if (rowOffset > unique.Length)
+                return (null, SoftBudgetPage.PastEnd(tool, "the dynamic invocation document"));
+            var count = Math.Min(pageLimit - items.Count, unique.Length - rowOffset);
+            items.AddRange(unique.Skip(rowOffset).Take(count));
+            rowOffset += count;
+            processedUnit = true;
+            if (rowOffset == unique.Length)
             {
-                break;
+                docIndex++;
+                rowOffset = 0;
             }
+            if (items.Count == pageLimit) break;
         }
 
-        return SoftBudgetPage.Page(
+        return (SoftBudgetPage.Finish(
             items,
-            epoch,
+            moreItems: docIndex < documents.Length,
             budgetHit: clock.Elapsed >= budget,
-            cursor,
-            pageLimit,
-            "project_list_dynamic_invocations",
-            projectId,
-            "Project has no dynamic invocation sites.",
-            "Dynamic invocation page complete.",
-            "the dynamic invocation list",
-            scanIncomplete: stoppedEarly);
+            () => FindRefsPageCursor.Encode(epoch, false, docIndex, rowOffset, tool, projectId, stage: 2),
+            tool,
+            items.Count == 0 && cursor is null
+                ? "Project has no dynamic invocation sites."
+                : "Dynamic invocation page complete."), null);
     }
+
+    private static void ObserveFault(Task task) =>
+        _ = task.ContinueWith(static failed => _ = failed.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     private Project? ResolveProject(IWorkspaceSession session, string projectId, out SymbolQueryError? error)
     {

@@ -33,6 +33,9 @@ public sealed class WorkspaceHostOptions
     /// </summary>
     public Action? BeforeApplyFinalPathGate { get; init; }
 
+    /// <summary>Test seam invoked immediately before an apply waits for the write lock.</summary>
+    internal Action? BeforeWriteLockForTests { get; init; }
+
     /// <summary>
     /// Test seam invoked before each disk write of an apply-failure rollback.
     /// Runs outside the status gate. Production leaves this null.

@@ -115,6 +115,7 @@ public class Q1_PartialPairingTests
         var property = compilation.GetTypeByMetadataName("C")!.GetMembers("P").OfType<IPropertySymbol>().Single();
         Assert.Null(property.PartialDefinitionPart);
         Assert.Null(property.PartialImplementationPart);
+        Assert.False(property.IsPartialDefinition);
     }
 
     [Fact]
@@ -131,9 +132,11 @@ public class Q1_PartialPairingTests
         _output.WriteLine($"impl: PartialDefinitionPart={impl.PartialDefinitionPart}, PartialImplementationPart={impl.PartialImplementationPart}");
 
         Assert.Null(def.PartialDefinitionPart);
+        Assert.True(def.IsPartialDefinition);
         SymbolAssert.SameSymbol(impl, def.PartialImplementationPart);
         SymbolAssert.SameSymbol(def, impl.PartialDefinitionPart);
         Assert.Null(impl.PartialImplementationPart);
+        Assert.False(impl.IsPartialDefinition);
     }
 
     [Fact]

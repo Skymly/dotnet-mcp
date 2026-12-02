@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using DotNetMcp.Core;
 using DotNetMcp.Server;
 
@@ -5,18 +8,46 @@ namespace DotNetMcp.Tests;
 
 public class MsBuildWorkspaceIntegrationTests
 {
-    public static string FixturesRoot { get; } = Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, "fixtures"));
+    private static readonly Lazy<string> AllFixtures = new(() => CreateFixtureSnapshot(null));
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<string>> IsolatedFixtures = new();
 
-    public static string SampleSlnx => Path.Combine(FixturesRoot, "SampleFilter", "Sample.slnx");
-    public static string SampleSlnf => Path.Combine(FixturesRoot, "SampleFilter", "Sample.slnf");
-    public static string MultiTfmProject => Path.Combine(FixturesRoot, "MultiTfm", "MultiTfm.csproj");
-    public static string VbProject => Path.Combine(FixturesRoot, "MixedCsharpVb", "VbLib", "VbLib.vbproj");
-    public static string MixedSlnx => Path.Combine(FixturesRoot, "MixedCsharpVb", "Mixed.slnx");
-    public static string FsProject => Path.Combine(FixturesRoot, "MixedCsharpVb", "FsLib", "FsLib.fsproj");
-    public static string MixedWithFsSlnx => Path.Combine(FixturesRoot, "MixedCsharpVb", "MixedWithFs.slnx");
-    public static string AvaloniaProject => Path.Combine(FixturesRoot, "AvaloniaApp", "AvaloniaApp.csproj");
-    public static string AvaloniaMainWindow => Path.Combine(FixturesRoot, "AvaloniaApp", "MainWindow.axaml");
+    public static string FixturesRoot => AllFixtures.Value;
+    public static string IsolatedFixtureRoot(string name) =>
+        IsolatedFixtures.GetOrAdd(name, key => new Lazy<string>(() => CreateFixtureSnapshot(key))).Value;
+
+    public static string SampleSlnx => Path.Combine(IsolatedFixtureRoot("SampleFilter"), "Sample.slnx");
+    public static string SampleSlnf => Path.Combine(IsolatedFixtureRoot("SampleFilter"), "Sample.slnf");
+    public static string MultiTfmProject => Path.Combine(IsolatedFixtureRoot("MultiTfm"), "MultiTfm.csproj");
+    public static string VbProject => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "VbLib", "VbLib.vbproj");
+    public static string MixedSlnx => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "Mixed.slnx");
+    public static string FsProject => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "FsLib", "FsLib.fsproj");
+    public static string MixedWithFsSlnx => Path.Combine(IsolatedFixtureRoot("MixedCsharpVb"), "MixedWithFs.slnx");
+    public static string AvaloniaProject => Path.Combine(IsolatedFixtureRoot("AvaloniaApp"), "AvaloniaApp.csproj");
+    public static string AvaloniaMainWindow => Path.Combine(IsolatedFixtureRoot("AvaloniaApp"), "MainWindow.axaml");
+
+    private static string CreateFixtureSnapshot(string? name)
+    {
+        var sourceRoot = Path.Combine(AppContext.BaseDirectory, "fixtures");
+        var destination = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fixture-" + Guid.NewGuid().ToString("N"));
+        CopyFixtureDirectory(name is null ? sourceRoot : Path.Combine(sourceRoot, name), destination);
+        if (name is not null)
+        {
+            foreach (var file in new[] { ".editorconfig", "Directory.Build.props", "Directory.Packages.props" })
+            {
+                var source = Path.Combine(sourceRoot, file);
+                var target = Path.Combine(destination, file);
+                if (File.Exists(source) && !File.Exists(target))
+                {
+                    File.Copy(source, target);
+                }
+            }
+        }
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try { Directory.Delete(destination, recursive: true); } catch { }
+        };
+        return destination;
+    }
 
 
     [Fact]
@@ -520,49 +551,56 @@ public class MsBuildWorkspaceIntegrationTests
     [Fact]
     public async Task workspace_open_generator_host_unbuilt_analyzer_reference_surfaces_declared_path()
     {
-        // Issue #551: the fixture declares <ProjectReference OutputItemType="Analyzer"> to
-        // CustomGenerator, and the fixture copy carries no build output — MSBuild declares
-        // the analyzer path but Roslyn cannot materialize the assembly. The tool must
-        // surface that declared path instead of a silent empty generator list.
-        var project = Path.Combine(FixturesRoot, "GeneratorHost", "GeneratorHost.csproj");
-        Assert.True(File.Exists(project), $"Missing fixture: {project}");
-        Assert.True(File.Exists(
-            Path.Combine(FixturesRoot, "CustomGenerator", "CustomGenerator.csproj")),
-            "Missing fixture: CustomGenerator.csproj");
+        var root = CreateTempDir("unbuilt-generator");
+        try
+        {
+            CopyFixtureDirectory(Path.Combine(FixturesRoot, "GeneratorHost"), Path.Combine(root, "GeneratorHost"));
+            CopyFixtureDirectory(Path.Combine(FixturesRoot, "CustomGenerator"), Path.Combine(root, "CustomGenerator"));
+            var project = Path.Combine(root, "GeneratorHost", "GeneratorHost.csproj");
+            var generatorProject = Path.Combine(root, "CustomGenerator", "CustomGenerator.csproj");
+            var projectBytes = await File.ReadAllBytesAsync(project);
+            var generatorProjectBytes = await File.ReadAllBytesAsync(generatorProject);
 
-        await using var fx = new InProcessMcpFixture(TrustedRoots.Create([FixturesRoot]));
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]));
 
-        var open = await fx.Client.CallToolAsync(
-            "workspace_open",
-            new Dictionary<string, object?> { ["path"] = project });
-        Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
-        await WorkspaceReady.WaitUntilReadyAsync(fx, WorkspaceReady.MsBuildTimeout);
+            var open = await fx.Client.CallToolAsync(
+                "workspace_open",
+                new Dictionary<string, object?> { ["path"] = project });
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+            await WorkspaceReady.WaitUntilReadyAsync(fx, WorkspaceReady.MsBuildTimeout);
+            Assert.Equal(projectBytes, await File.ReadAllBytesAsync(project));
+            Assert.Equal(generatorProjectBytes, await File.ReadAllBytesAsync(generatorProject));
 
-        var list = await fx.Client.CallToolAsync(
-            "workspace_list_projects",
-            new Dictionary<string, object?>());
-        Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
-        var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list);
-        var hostId = Assert.Single(projects.Projects, p =>
-            p.Name.Contains("GeneratorHost", StringComparison.OrdinalIgnoreCase)).ProjectId;
+            var list = await fx.Client.CallToolAsync(
+                "workspace_list_projects",
+                new Dictionary<string, object?>());
+            Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
+            var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list);
+            var hostId = Assert.Single(projects.Projects, p =>
+                p.Name.Contains("GeneratorHost", StringComparison.OrdinalIgnoreCase)).ProjectId;
 
-        var result = await fx.Client.CallToolAsync(
-            "project_list_generators",
-            new Dictionary<string, object?> { ["projectId"] = hostId });
-        Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
-        var body = InProcessMcpFixture.Deserialize<ProjectListGeneratorsResultDto>(result);
+            var result = await fx.Client.CallToolAsync(
+                "project_list_generators",
+                new Dictionary<string, object?> { ["projectId"] = hostId });
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            var body = InProcessMcpFixture.Deserialize<ProjectListGeneratorsResultDto>(result);
 
-        var unresolved = Assert.Single(body.UnresolvedAnalyzerReferences!);
-        Assert.EndsWith("CustomGenerator.dll", unresolved, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(
-            Path.Combine("CustomGenerator", "bin"),
-            unresolved,
-            StringComparison.OrdinalIgnoreCase);
-        Assert.False(File.Exists(unresolved), $"Expected an unbuilt analyzer path, found: {unresolved}");
-        Assert.DoesNotContain(body.Generators, g =>
-            string.Equals(g.AssemblyName, "CustomGenerator", StringComparison.Ordinal));
-        Assert.False(string.IsNullOrWhiteSpace(body.Message));
-        Assert.Contains("unresolvedAnalyzerReferences", body.Message, StringComparison.Ordinal);
+            var unresolved = Assert.Single(body.UnresolvedAnalyzerReferences!);
+            Assert.EndsWith("CustomGenerator.dll", unresolved, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(
+                Path.Combine("CustomGenerator", "bin"),
+                unresolved,
+                StringComparison.OrdinalIgnoreCase);
+            Assert.False(File.Exists(unresolved), $"Expected an unbuilt analyzer path, found: {unresolved}");
+            Assert.DoesNotContain(body.Generators, g =>
+                string.Equals(g.AssemblyName, "CustomGenerator", StringComparison.Ordinal));
+            Assert.False(string.IsNullOrWhiteSpace(body.Message));
+            Assert.Contains("unresolvedAnalyzerReferences", body.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
     }
 
     [Fact]
@@ -925,6 +963,18 @@ public class MsBuildWorkspaceIntegrationTests
         try
         {
             RunDotnetBuild(fsproj);
+            var assemblyPath = Path.Combine(root, "FsApp", "bin", "Release", "net8.0", "FsApp.dll");
+            using (var stream = File.OpenRead(assemblyPath))
+            using (var pe = new PEReader(stream))
+            {
+                var metadata = pe.GetMetadataReader();
+                var module = Assert.Single(metadata.TypeDefinitions.Select(metadata.GetTypeDefinition), type =>
+                    metadata.GetString(type.Namespace) == "FsApp" &&
+                    metadata.GetString(type.Name) == "Use");
+                Assert.Contains(module.GetMethods().Select(metadata.GetMethodDefinition), method =>
+                    metadata.GetString(method.Name) == "take" &&
+                    (method.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public);
+            }
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
                 solutionLoader: null);
@@ -956,6 +1006,285 @@ public class MsBuildWorkspaceIntegrationTests
                 "symbol_resolve",
                 new Dictionary<string, object?> { ["name"] = "FsApp.Use.take" });
             Assert.True(resolved.IsError is not true, InProcessMcpFixture.TextOf(resolved));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task workspace_open_fsharp_cross_project_refuses_csharp_rename_but_allows_unrelated_and_private()
+    {
+        var root = CreateTempDir("cs-to-fs");
+        CopyDirectory(Path.Combine(FixturesRoot, "FsharpProjectRef"), root);
+        try
+        {
+            var csPath = Path.Combine(root, "CsDep", "Marker.cs");
+            var fsPath = Path.Combine(root, "FsApp", "Use.fs");
+            var original = await File.ReadAllTextAsync(csPath);
+            await File.WriteAllTextAsync(csPath,
+                "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"FsApp\")]\n" +
+                original.Replace(
+                "public static int Value", "private static int Hidden => 2;\n    public static int Value",
+                StringComparison.Ordinal) + """
+
+                internal static class InternalMarker { internal static int Value => 3; }
+                public class BaseMarker { protected int ProtectedValue => 4; }
+                file class LocalOnly { public int Value => 5; }
+
+                """);
+            await File.AppendAllTextAsync(fsPath, """
+
+                let internalValue = CsDep.InternalMarker.Value
+                type Derived() =
+                    inherit CsDep.BaseMarker()
+                    member this.Read() = this.ProtectedValue
+
+                """);
+            Directory.CreateDirectory(Path.Combine(root, "Independent"));
+            await File.WriteAllTextAsync(Path.Combine(root, "Independent", "Independent.fsproj"), """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><Compile Include="Alone.fs" /></ItemGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Independent", "Alone.fs"), "module Independent\nlet value = 1\n");
+            Directory.CreateDirectory(Path.Combine(root, "Unused"));
+            await File.WriteAllTextAsync(Path.Combine(root, "Unused", "Unused.csproj"), """
+                <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Unused", "Lonely.cs"), "namespace Unused; public class Lonely { }\n");
+            var slnx = Path.Combine(root, "Mixed.slnx");
+            await File.WriteAllTextAsync(slnx, """
+                <Solution>
+                  <Project Path="CsDep/CsDep.csproj" />
+                  <Project Path="FsApp/FsApp.fsproj" />
+                  <Project Path="Independent/Independent.fsproj" />
+                  <Project Path="Unused/Unused.csproj" />
+                </Solution>
+                """);
+            RunDotnetBuild(slnx);
+            var csBefore = await File.ReadAllBytesAsync(csPath);
+            var fsBefore = await File.ReadAllBytesAsync(fsPath);
+            await using (var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), solutionLoader: null))
+            {
+                await WorkspaceReady.OpenUntilReadyAsync(fx, slnx, WorkspaceReady.MsBuildTimeout);
+                var list = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+                Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
+                var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects;
+                var csId = Assert.Single(projects, project => project.Name == "CsDep").ProjectId;
+                var unusedId = Assert.Single(projects, project => project.Name == "Unused").ProjectId;
+                var marker = await ResolveHandleAsync(fx, "CsDep.Marker", csId);
+                var preview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = marker, ["newName"] = "RenamedMarker" });
+                Assert.True(preview.IsError is true, InProcessMcpFixture.TextOf(preview));
+                var error = InProcessMcpFixture.Deserialize<PolicyErrorDto>(preview);
+                Assert.Equal(PolicyErrorCodes.FSharpCrossProjectRenameUnsupported, error.Error);
+                Assert.Contains("FsApp", error.Message, StringComparison.Ordinal);
+                Assert.DoesNotContain("Independent", error.Message, StringComparison.Ordinal);
+
+                foreach (var name in new[]
+                {
+                    "CsDep.InternalMarker", "CsDep.InternalMarker.Value", "CsDep.BaseMarker.ProtectedValue"
+                })
+                {
+                    var visible = await ResolveHandleAsync(fx, name, csId);
+                    var refused = await fx.Client.CallToolAsync("symbol_preview_rename",
+                        new Dictionary<string, object?> { ["handle"] = visible, ["newName"] = "Changed" });
+                    Assert.True(refused.IsError is true, InProcessMcpFixture.TextOf(refused));
+                    Assert.Equal(PolicyErrorCodes.FSharpCrossProjectRenameUnsupported,
+                        InProcessMcpFixture.Deserialize<PolicyErrorDto>(refused).Error);
+                }
+
+                var hidden = await ResolveHandleAsync(fx, "CsDep.Marker.Hidden", csId);
+                var privatePreview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = hidden, ["newName"] = "Secret" });
+                Assert.True(privatePreview.IsError is not true, InProcessMcpFixture.TextOf(privatePreview));
+                var lonely = await ResolveHandleAsync(fx, "Unused.Lonely", unusedId);
+                var independentPreview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = lonely, ["newName"] = "Alone" });
+                Assert.True(independentPreview.IsError is not true, InProcessMcpFixture.TextOf(independentPreview));
+                var fileLocal = await ResolveHandleAsync(fx, "CsDep.LocalOnly.Value", csId);
+                var fileLocalPreview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = fileLocal, ["newName"] = "Entry" });
+                Assert.True(fileLocalPreview.IsError is not true, InProcessMcpFixture.TextOf(fileLocalPreview));
+            }
+            Assert.Equal(csBefore, await File.ReadAllBytesAsync(csPath));
+            Assert.Equal(fsBefore, await File.ReadAllBytesAsync(fsPath));
+            RunDotnetBuild(slnx);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task workspace_open_fsharp_cross_project_refuses_csharp_metadata_output_rename(bool copiedReference)
+    {
+        var root = CreateTempDir("cs-metadata-to-fs");
+        CopyDirectory(Path.Combine(FixturesRoot, "FsharpProjectRef"), root);
+        try
+        {
+            var csPath = Path.Combine(root, "CsDep", "Marker.cs");
+            var fsPath = Path.Combine(root, "FsApp", "Use.fs");
+            var csProject = Path.Combine(root, "CsDep", "CsDep.csproj");
+            var fsProject = Path.Combine(root, "FsApp", "FsApp.fsproj");
+            var csProjectText = await File.ReadAllTextAsync(csProject);
+            await File.WriteAllTextAsync(csProject, csProjectText.Replace(
+                "<TargetFramework>net8.0</TargetFramework>",
+                "<TargetFramework>net8.0</TargetFramework><AssemblyName>ActualContract</AssemblyName>",
+                StringComparison.Ordinal));
+            var hintPath = copiedReference
+                ? "../Copied/Unused.dll"
+                : "../CsDep/bin/Release/net8.0/ActualContract.dll";
+            await File.WriteAllTextAsync(fsProject, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+                  <ItemGroup>
+                    <Compile Include="Use.fs" />
+                    <Reference Include="ActualContract"><HintPath>REFERENCE_HINT</HintPath></Reference>
+                  </ItemGroup>
+                </Project>
+                """.Replace("REFERENCE_HINT", hintPath, StringComparison.Ordinal));
+            RunDotnetBuild(csProject);
+            var releaseOutput = Path.Combine(root, "CsDep", "bin", "Release", "net8.0", "ActualContract.dll");
+            if (copiedReference)
+            {
+                Directory.CreateDirectory(Path.Combine(root, "Copied"));
+                File.Copy(releaseOutput, Path.Combine(root, "Copied", "Unused.dll"));
+            }
+            Directory.CreateDirectory(Path.Combine(root, "Unused"));
+            await File.WriteAllTextAsync(Path.Combine(root, "Unused", "Unused.csproj"), """
+                <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Unused", "Lonely.cs"), "namespace Unused; public class Lonely { }\n");
+            var slnx = Path.Combine(root, "Mixed.slnx");
+            await File.WriteAllTextAsync(slnx, """
+                <Solution><Project Path="CsDep/CsDep.csproj" /><Project Path="FsApp/FsApp.fsproj" /><Project Path="Unused/Unused.csproj" /></Solution>
+                """);
+            RunDotnetBuild(slnx);
+            RunDotnetBuild(csProject, "Debug");
+            var debugOutput = Path.Combine(root, "CsDep", "bin", "Debug", "net8.0", "ActualContract.dll");
+            File.SetLastWriteTimeUtc(releaseOutput, DateTime.UtcNow.AddMinutes(-2));
+            File.SetLastWriteTimeUtc(debugOutput, DateTime.UtcNow.AddMinutes(-1));
+            Assert.True(File.GetLastWriteTimeUtc(debugOutput) > File.GetLastWriteTimeUtc(releaseOutput));
+            var csBefore = await File.ReadAllBytesAsync(csPath);
+            var fsBefore = await File.ReadAllBytesAsync(fsPath);
+            await using (var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), solutionLoader: null))
+            {
+                await WorkspaceReady.OpenUntilReadyAsync(fx, slnx, WorkspaceReady.MsBuildTimeout);
+                var list = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+                var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects;
+                var csId = Assert.Single(projects, project => project.Name == "CsDep").ProjectId;
+                var marker = await ResolveHandleAsync(fx, "CsDep.Marker", csId);
+                var preview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = marker, ["newName"] = "RenamedMarker" });
+                Assert.True(preview.IsError is true, InProcessMcpFixture.TextOf(preview));
+                var error = InProcessMcpFixture.Deserialize<PolicyErrorDto>(preview);
+                Assert.Equal(PolicyErrorCodes.FSharpCrossProjectRenameUnsupported, error.Error);
+                Assert.Contains("FsApp", error.Message, StringComparison.Ordinal);
+                var unusedId = Assert.Single(projects, project => project.Name == "Unused").ProjectId;
+                var lonely = await ResolveHandleAsync(fx, "Unused.Lonely", unusedId);
+                var unrelated = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = lonely, ["newName"] = "Alone" });
+                Assert.True(unrelated.IsError is not true, InProcessMcpFixture.TextOf(unrelated));
+            }
+            Assert.Equal(csBefore, await File.ReadAllBytesAsync(csPath));
+            Assert.Equal(fsBefore, await File.ReadAllBytesAsync(fsPath));
+            RunDotnetBuild(slnx);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task workspace_open_fsharp_cross_project_refuses_csharp_only_for_nested_output_owner(bool sameIdentity)
+    {
+        var root = CreateTempDir("nested-metadata-owner");
+        try
+        {
+            var parentDir = Path.Combine(root, "Parent");
+            var nestedDir = Path.Combine(parentDir, "bin", "Nested");
+            var fsDir = Path.Combine(root, "FsApp");
+            Directory.CreateDirectory(nestedDir);
+            Directory.CreateDirectory(fsDir);
+            var parentSource = Path.Combine(parentDir, "Parent.cs");
+            var nestedSource = Path.Combine(nestedDir, "Nested.cs");
+            var fsSource = Path.Combine(fsDir, "Use.fs");
+            const string project = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>SharedContract</AssemblyName></PropertyGroup>
+                </Project>
+                """;
+            await File.WriteAllTextAsync(Path.Combine(parentDir, "Parent.csproj"), project);
+            await File.WriteAllTextAsync(parentSource, "namespace Parent; public class Target { }\n");
+            var nestedProject = Path.Combine(nestedDir, "Nested.csproj");
+            await File.WriteAllTextAsync(nestedProject, sameIdentity ? project : project.Replace(
+                "<AssemblyName>SharedContract</AssemblyName>",
+                "<AssemblyName>SharedContract</AssemblyName><AssemblyVersion>2.0.0.0</AssemblyVersion>",
+                StringComparison.Ordinal));
+            await File.WriteAllTextAsync(nestedSource, "namespace Nested; public static class Marker { public static int Value => 1; }\n");
+            await File.WriteAllTextAsync(Path.Combine(fsDir, "FsApp.fsproj"), """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+                  <ItemGroup>
+                    <Compile Include="Use.fs" />
+                    <Reference Include="SharedContract"><HintPath>../Parent/bin/Nested/bin/Release/net8.0/SharedContract.dll</HintPath></Reference>
+                  </ItemGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(fsSource, "module FsApp.Use\nlet value = Nested.Marker.Value\n");
+            RunDotnetBuild(nestedProject);
+            var slnx = Path.Combine(root, "Mixed.slnx");
+            await File.WriteAllTextAsync(slnx, """
+                <Solution>
+                  <Project Path="Parent/Parent.csproj" />
+                  <Project Path="Parent/bin/Nested/Nested.csproj" />
+                  <Project Path="FsApp/FsApp.fsproj" />
+                </Solution>
+                """);
+            RunDotnetBuild(slnx);
+            var parentBefore = await File.ReadAllBytesAsync(parentSource);
+            var nestedBefore = await File.ReadAllBytesAsync(nestedSource);
+            var fsBefore = await File.ReadAllBytesAsync(fsSource);
+            await using (var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), solutionLoader: null))
+            {
+                await WorkspaceReady.OpenUntilReadyAsync(fx, slnx, WorkspaceReady.MsBuildTimeout);
+                var list = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+                var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects;
+                var parentId = Assert.Single(projects, project => project.Name == "Parent").ProjectId;
+                var nestedId = Assert.Single(projects, project => project.Name == "Nested").ProjectId;
+                var parent = await ResolveHandleAsync(fx, "Parent.Target", parentId);
+                var allowed = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = parent, ["newName"] = "RenamedTarget" });
+                if (sameIdentity)
+                {
+                    Assert.True(allowed.IsError is true, InProcessMcpFixture.TextOf(allowed));
+                    Assert.Equal(PolicyErrorCodes.FSharpCrossProjectRenameUnsupported,
+                        InProcessMcpFixture.Deserialize<PolicyErrorDto>(allowed).Error);
+                }
+                else
+                {
+                    Assert.True(allowed.IsError is not true, InProcessMcpFixture.TextOf(allowed));
+                }
+                var nested = await ResolveHandleAsync(fx, "Nested.Marker", nestedId);
+                var refused = await fx.Client.CallToolAsync("symbol_preview_rename",
+                    new Dictionary<string, object?> { ["handle"] = nested, ["newName"] = "RenamedMarker" });
+                Assert.True(refused.IsError is true, InProcessMcpFixture.TextOf(refused));
+                Assert.Equal(PolicyErrorCodes.FSharpCrossProjectRenameUnsupported,
+                    InProcessMcpFixture.Deserialize<PolicyErrorDto>(refused).Error);
+            }
+            Assert.Equal(parentBefore, await File.ReadAllBytesAsync(parentSource));
+            Assert.Equal(nestedBefore, await File.ReadAllBytesAsync(nestedSource));
+            Assert.Equal(fsBefore, await File.ReadAllBytesAsync(fsSource));
         }
         finally
         {
@@ -1085,6 +1414,24 @@ public class MsBuildWorkspaceIntegrationTests
         return InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(resolved).Handle;
     }
 
+    private static void CopyFixtureDirectory(string source, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var file in Directory.GetFiles(source))
+        {
+            File.Copy(file, Path.Combine(dest, Path.GetFileName(file)));
+        }
+
+        foreach (var dir in Directory.GetDirectories(source))
+        {
+            var name = Path.GetFileName(dir);
+            if (name is not ("bin" or "obj"))
+            {
+                CopyFixtureDirectory(dir, Path.Combine(dest, name));
+            }
+        }
+    }
+
     private static void CopyDirectory(string source, string dest)
     {
         foreach (var dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
@@ -1100,12 +1447,12 @@ public class MsBuildWorkspaceIntegrationTests
         }
     }
 
-    private static void RunDotnetBuild(string project)
+    private static void RunDotnetBuild(string project, string configuration = "Release")
     {
         var start = new System.Diagnostics.ProcessStartInfo
         {
             FileName = "dotnet",
-            Arguments = $"build \"{project}\" -c Release --nologo",
+            Arguments = $"build \"{project}\" -c {configuration} --nologo --disable-build-servers -m:1",
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,

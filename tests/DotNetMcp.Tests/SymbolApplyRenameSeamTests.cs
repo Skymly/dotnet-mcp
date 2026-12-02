@@ -8,6 +8,69 @@ namespace DotNetMcp.Tests;
 public class SymbolApplyRenameSeamTests
 {
     [Fact]
+    public async Task partial_rollback_error_is_exposed_by_mcp_and_blocks_new_sessions()
+    {
+        const string writeDetail = "injected-write-detail";
+        const string rollbackDetail = "injected-rollback-detail";
+        var root = CreateTempDir("private-partial");
+        var projectDir = Path.Combine(root, "lib");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        var writes = 0;
+        try
+        {
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]),
+                FakeSolutionLoader.ImmediateWithRenameOnDisk(projectDir),
+                new WorkspaceHostOptions
+                {
+                    FileWatcher = new ManualWorkspaceFileWatcher(),
+                    Debounce = TimeSpan.Zero,
+                    BeforeApplyFinalPathGate = () =>
+                    {
+                        if (Interlocked.Increment(ref writes) == 2) throw new IOException(writeDetail);
+                    },
+                    BeforeRollbackWrite = () => throw new IOException(rollbackDetail)
+                });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var resolved = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "RenameApp.Widget.Ping" });
+            Assert.True(resolved.IsError is not true, InProcessMcpFixture.TextOf(resolved));
+            var handle = InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(resolved).Handle;
+            var preview = await fx.Client.CallToolAsync("symbol_preview_rename",
+                new Dictionary<string, object?> { ["handle"] = handle, ["newName"] = "Pong" });
+            Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
+            var held = InProcessMcpFixture.Deserialize<SymbolPreviewRenameResultDto>(preview);
+            Assert.Equal(2, held.Documents.Count);
+            var apply = await fx.Client.CallToolAsync("symbol_apply_rename",
+                new Dictionary<string, object?> { ["previewId"] = held.PreviewId });
+            Assert.True(apply.IsError is true, InProcessMcpFixture.TextOf(apply));
+            var error = InProcessMcpFixture.Deserialize<PolicyErrorDto>(apply);
+            Assert.Equal(PolicyErrorCodes.WorkspaceEditRollbackIncomplete, error.Error);
+            Assert.Equal(new[] { held.Documents[0].Path }, error.AffectedPaths);
+            var errorText = InProcessMcpFixture.TextOf(apply);
+            Assert.DoesNotContain(writeDetail, errorText, StringComparison.Ordinal);
+            Assert.DoesNotContain(rollbackDetail, errorText, StringComparison.Ordinal);
+            Assert.DoesNotContain("same previewId", error.SuggestedAction, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(held.Documents[0].NewText, await File.ReadAllTextAsync(held.Documents[0].Path));
+            Assert.Equal(held.Documents[1].OldText, await File.ReadAllTextAsync(held.Documents[1].Path));
+            Assert.Equal(held.Epoch + 1, fx.WorkspaceHost.CurrentEpoch);
+            var status = await fx.Client.CallToolAsync("workspace_status", new Dictionary<string, object?>());
+            var statusDto = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(status);
+            Assert.Equal("failed", statusDto.Phase);
+            Assert.Equal(PolicyErrorCodes.WorkspaceEditRollbackIncomplete, statusDto.ErrorCode);
+            var query = await fx.Client.CallToolAsync("symbol_resolve",
+                new Dictionary<string, object?> { ["name"] = "RenameApp.Widget.Ping" });
+            Assert.Equal(PolicyErrorCodes.WorkspaceNotReady, InProcessMcpFixture.Deserialize<PolicyErrorDto>(query).Error);
+            var retry = fx.WorkspaceEdit.Apply(held.PreviewId, WorkspaceEditKind.RenamePreview);
+            Assert.Equal(PolicyErrorCodes.PreviewNotFound, retry.Error?.Error);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
     public async Task affected_scope_and_snapshot_include_every_owner_of_a_linked_path()
     {
         var workspace = new AdhocWorkspace();
@@ -346,7 +409,7 @@ public class SymbolApplyRenameSeamTests
             var planted = fx.WorkspaceEdit.Preview(new WorkspaceEditDraft(
                 WorkspaceEditKind.RenamePreview,
                 [new WorkspaceEditDocument(outside, "secret-source", "leaked")],
-                []));
+                []), fx.WorkspaceHost.CurrentEpoch);
             Assert.True(planted.Failed);
             Assert.Equal(PolicyErrorCodes.PreviewPathOutsideTrustedRoots, planted.Error!.Error);
             Assert.DoesNotContain("secret-source", planted.Error.Message, StringComparison.Ordinal);
@@ -365,7 +428,7 @@ public class SymbolApplyRenameSeamTests
     {
         var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-apply-" + prefix + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        return dir;
+        return PathPolicy.Normalize(dir);
     }
 
     private static void TryDelete(string dir)

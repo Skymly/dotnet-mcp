@@ -6,7 +6,7 @@
 
 | 问题 | 结论 |
 |------|------|
-| 阻塞式 `tools/call` 加载大方案会不会在用户客户端失败？ | **会（或即将会）**：默认/常见超时 ≈ **60s**；进度通知**不能**当作 keepalive。S2 观测加载 ~15–20s 虽暂低于 60s，但无余量且方案更大时必爆。 |
+| 阻塞式 `tools/call` 会不会超时？ | 取决于客户端实际的工具期限。显式 60s CTS 打断了 90s 调用，进度没有延长该 CTS；本次无调用方期限的 C# 对照正常完成。 |
 | v0 加载交互形状 | **确认 ADR-0003 §1**：`workspace_open`（立即返回）+ `workspace_status`（轮询）+ `SuggestedAction` |
 | Tasks 扩展 | **可作为增强路径**（协议 **2026-07-28** + 客户端 opt-in）；**不能**替代手工基线 |
 | 软预算 + 游标 | **可行**；文案须明确「带 nextCursor 续页，勿从头重试」 |
@@ -21,7 +21,7 @@
 |---------------|------|------|
 | C# MCP Client via **stdio**（本 spike 主探针） | MCP 2.1.0 | `sleep_long(90)` + 60s `CancellationToken` → **`TaskCanceledException` @ ~60012 ms**（[`timeout-60.json`](data/timeout-60.json)） |
 | C# in-process harness | 同上 | 短超时（~400ms）同样取消客户端等待 |
-| Claude Code CLI | **2.1.224** | 支持 `--mcp-config` / `MCP_TIMEOUT`；本机 `claude -p` 因 **未登录** 未能完成工具调用。按 ADR/产品文档：默认仍应按 **60s** 规划；`MCP_TIMEOUT`（ms）可延长。 |
+| Claude Code CLI | **2.1.224** | 历史 `claude -p` 因未登录没有开始工具调用。启动/连接期限不是长工具请求的期限；此处没有测得后者。 |
 | Claude Desktop | （未在本机实测） | 沿用 ADR-0003：硬编码 ~60s，配置 timeout 常被忽略 |
 | VS Code Copilot / Cursor（TS SDK 系） | TS SDK `DEFAULT_REQUEST_TIMEOUT_MSEC=60000` | 默认 60s；可用 per-request `timeout`，但产品 UI 未必暴露 |
 
@@ -29,7 +29,7 @@
 
 ### Q2 — 进度是否延长超时
 
-**否（默认路径）。**
+**进度不能延长本实验显式设置的 CTS。** 是否重置客户端自己的期限取决于客户端配置。
 
 - stdio 探针：`sleep_with_progress(90)` 在 60s 内收到 **59** 次 progress，仍在 **~60018 ms** 被取消（[`progress-60.json`](data/progress-60.json)）。
 - TS SDK：`resetTimeoutOnProgress` **默认 false**；仅当客户端显式开启（且正确注入 `progressToken`）时进度才重置计时器。不可假设 Cursor/Desktop 开启。
@@ -39,8 +39,8 @@
 
 - 服务器 `.WithTasks(new InMemoryMcpTaskStore())` 后协商协议 **`2026-07-28`**，capabilities.extensions 含 **`io.modelcontextprotocol/tasks`**（[`server-caps.txt`](data/server-caps.txt)）。
 - C# 客户端 `CallToolAsTaskAsync` → 立即 `CreateTaskResult` → `tasks/get` 轮询 → `CompletedTaskResult`（in-process + stdio 均通过）。
-- `tasks/cancel` → `CancelledTaskResult`，并触发工具侧取消（测试覆盖）。
-- **要求**：客户端协议 ≥ 2026-07-28 **且** opt-in。旧客户端 / 未 opt-in 时走同步 `tools/call`，仍受 60s 约束。
+- 历史 `tasks/cancel` 测试只观测 `CancelledTaskResult`。本次复跑先等同一请求的处理器进入，再取消并分别检查任务终态及处理器 `cancelled` 日志，且未见 `completed`；不把任务存储状态当作处理器已停止的证据。
+- **要求**：客户端协议 ≥ 2026-07-28 **且** opt-in。未 opt-in 时走普通 `tools/call`，服从该客户端的调用期限。
 - **产品决策**：Tasks = **增强**；手工 `open/status` = **基线**（所有客户端可用）。
 
 ### Q4 — 手工模式（ADR-0003 §1）
@@ -80,14 +80,14 @@ Spike 工具名可以映射产品的非阻塞行为，但返回字段不是同�
 
 ### Q7 — 软预算观感
 
-`soft_budget_page`：在预算内返回部分 `items` + `truncated=true` + `nextCursor` + 明确续页文案。第二次带 cursor 返回后续项。形状与 S2 软预算表兼容；**模型是否会按文案续页未做会话验证**（仅协议/API 层确认）。
+`soft_budget_page`：页满与软预算耗尽均可返回 `nextCursor`，但只有后者报告 `Soft budget reached`。`pageSize=1`、100 ms 预算、每项 1 ms 的三页依次返回 item-0/1/2，末页完成；25 ms 预算、每项 10 ms 的大页仅取两项，续页从 item-2 开始。**模型是否会按文案续页未做会话验证**（仅协议/API 层确认）。
 
 ### Q8 — 客户端兼容矩阵
 
 | 客户端 | 版本（本 spike） | 协议 | 超时 | Tasks | 进度 keepalive | 证据级别 |
 |--------|------------------|------|------|-------|----------------|----------|
 | C# MCP Client（stdio 探针） | 2.1.0 | 2026-07-28 | 调用方 CTS；模拟 60s 实测成立 | 支持（opt-in API） | 否 | **本机实测** |
-| Claude Code CLI | 2.1.224 | （未登录未测协商） | 默认按 60s 规划；`MCP_TIMEOUT` **未在本机验证** | 未知；勿依赖 | 勿依赖 | 版本已记录；交互未测 |
+| Claude Code CLI | 2.1.224 | （未登录未测协商） | 未测到工具调用期限 | 未知；勿依赖 | 勿依赖 | 版本已记录；交互未测 |
 | Claude Desktop | — | — | ~60s 硬编码（既有 ADR 证据） | 通常无 | 否 | **既有证据，非本 spike 点击** |
 | Cursor / VS Code Copilot（TS SDK） | TS 默认 60s | 视客户端 | 默认 60s；`resetTimeoutOnProgress` 默认 false | 视客户端是否 opt-in | 默认否 | **SDK/文档外推** |
 
@@ -106,9 +106,9 @@ Spike 工具名可以映射产品的非阻塞行为，但返回字段不是同�
 
 > 在用户实际使用的客户端上，打开一个 145 项目的方案会不会失败？
 
-**协议层答案（本 spike 实测）**：默认/常见 **60s** `tools/call` 超时成立；进度不能保活；阻塞式长加载在该天花板下会失败。S2 显示部分方案 ~15–20s，看似「还能过」，但余量不足且不可移植。
+**协议层实测**：Windows、SDK 10.0.303、C# MCP 2.1.0，三个独立 stdio 服务都调用 90 秒工具。显式 60 秒 CTS 分别在 60,012 和 60,018 ms 取消，后者收到了 59 次进度；不设置调用方期限时 `sleep_long` 在 90,074 ms 成功，返回 `sleptSeconds=90`。[复跑结果](data/audit-stdio-rerun-20261201.json) 分开标记三个场景。不由此推断 C# 的精确默认上限，更不推断外部客户端的默认值。历史 `timeout-60.json` / `progress-60.json` 仅移除了首行传输日志 `stdio transport: dotnet S3.Server.dll`；原观察值未替换。
 
-**产品答案（外推至 Desktop/IDE，结合既有 ADR 证据）**：若 `workspace_open` 阻塞整次 `tools/call`，有真实失败风险。若采用本 spike 验证的手工形状（立即返回 + status 轮询，Tasks 作增强），**不会因 MCP 工具调用超时而失败**。Claude Code / Desktop / Copilot 的点击级复测仍建议补一次（见脆弱点）。
+**产品含义**：立即返回再查状态，可避免把整段加载塞进一次请求。不能保证客户端一定成功；本轮未在 Claude Code、Desktop、Copilot 或 Cursor 上执行 90 秒请求。
 
 ## 脆弱点
 

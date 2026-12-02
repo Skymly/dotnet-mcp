@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Text.Json;
 using DotNetMcp.Server;
 using ModelContextProtocol.Client;
 
@@ -14,6 +16,119 @@ public class PackedToolSmokeTests
     public const string SourceEnvironmentVariable = "DOTNET_MCP_PACKED_TOOL_SOURCE";
 
     private const string PackageId = "Skymly.DotNetMcp";
+
+    [PackedToolFact]
+    public async Task registry_manifest_requires_roots_for_isolated_installed_tool()
+    {
+        var source = Environment.GetEnvironmentVariable(SourceEnvironmentVariable)!;
+        var version = NewestPackedVersion(source);
+        var package = Path.Combine(source, $"{PackageId}.{version}.nupkg");
+        string id;
+        string packageVersion;
+        string inputName;
+        using (var archive = ZipFile.OpenRead(package))
+        {
+            var entry = archive.GetEntry(".mcp/server.json");
+            Assert.NotNull(entry);
+            using var stream = entry.Open();
+            using var manifest = await JsonDocument.ParseAsync(stream);
+            var packageMetadata = Assert.Single(manifest.RootElement.GetProperty("packages").EnumerateArray());
+            id = packageMetadata.GetProperty("identifier").GetString()!;
+            packageVersion = packageMetadata.GetProperty("version").GetString()!;
+            Assert.Equal(PackageId, id);
+            Assert.Equal(version, packageVersion);
+            var input = Assert.Single(packageMetadata.GetProperty("environmentVariables").EnumerateArray());
+            inputName = input.GetProperty("name").GetString()!;
+            Assert.Equal("DOTNET_MCP_TRUSTED_ROOTS", inputName);
+            Assert.True(input.GetProperty("isRequired").GetBoolean());
+            Assert.Equal("string", input.GetProperty("format").GetString());
+            Assert.False(string.IsNullOrWhiteSpace(input.GetProperty("description").GetString()));
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-registry-smoke-" + Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(root, "workspace");
+        var tools = Path.Combine(root, "tools");
+        var cache = Path.Combine(root, "packages");
+        var home = Path.Combine(root, "home");
+        Directory.CreateDirectory(workspace);
+        Directory.CreateDirectory(home);
+        var config = Path.Combine(root, "NuGet.Config");
+        await File.WriteAllTextAsync(config,
+            $"<configuration><packageSources><clear /><add key=\"local\" value=\"{System.Security.SecurityElement.Escape(Path.GetFullPath(source))}\" /></packageSources></configuration>");
+        var project = Path.Combine(workspace, "App.csproj");
+        await File.WriteAllTextAsync(project,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework>" +
+            "<GenerateMSBuildEditorConfigFile>false</GenerateMSBuildEditorConfigFile>" +
+            "<DisableImplicitFrameworkDefines>true</DisableImplicitFrameworkDefines></PropertyGroup></Project>");
+        await File.WriteAllTextAsync(Path.Combine(workspace, "Class1.cs"), "public class Class1 { }");
+        try
+        {
+            var install = await RunIsolatedAsync("dotnet",
+                ["tool", "install", id, "--version", packageVersion, "--tool-path", tools, "--configfile", config],
+                cache, home);
+            Assert.True(install.ExitCode == 0, install.Output);
+            var command = Path.Combine(tools, OperatingSystem.IsWindows() ? "dnmcp.exe" : "dnmcp");
+            var noRoots = await RunIsolatedAsync(command, [], cache, home);
+            Assert.Equal(1, noRoots.ExitCode);
+            Assert.Contains("TrustedRootsConfigurationFailed", noRoots.Output, StringComparison.Ordinal);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+            var environment = new Dictionary<string, string?>
+            {
+                ["NUGET_PACKAGES"] = cache,
+                ["DOTNET_CLI_HOME"] = home,
+                ["DOTNET_MCP_TRUSTED_ROOTS"] = null,
+            };
+            environment[inputName] = workspace;
+            await using var client = await McpClient.CreateAsync(
+                new StdioClientTransport(new StdioClientTransportOptions
+                {
+                    Name = "dotnet-mcp-registry",
+                    Command = command,
+                    Arguments = [],
+                    EnvironmentVariables = environment,
+                }), cancellationToken: timeout.Token);
+            var listedTools = await client.ListToolsAsync(cancellationToken: timeout.Token);
+            Assert.Contains(listedTools, tool => tool.Name == "workspace_open");
+            var open = await client.CallToolAsync("workspace_open",
+                new Dictionary<string, object?> { ["path"] = project }, cancellationToken: timeout.Token);
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+            await WaitUntilReadyAsync(client, timeout.Token);
+            var list = await client.CallToolAsync("workspace_list_projects",
+                new Dictionary<string, object?>(), cancellationToken: timeout.Token);
+            Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
+            var listedProject = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects);
+            Assert.Equal(PathPolicy.Normalize(project), listedProject.FilePath);
+            Assert.Equal("net10.0", listedProject.TargetFramework);
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunIsolatedAsync(
+        string command, string[] arguments, string cache, string home)
+    {
+        var start = new ProcessStartInfo(command) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        start.Environment["NUGET_PACKAGES"] = cache;
+        start.Environment["DOTNET_CLI_HOME"] = home;
+        start.Environment.Remove("DOTNET_MCP_TRUSTED_ROOTS");
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(4));
+        }
+        catch
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
+        }
+        return (process.ExitCode, (await stdout) + (await stderr));
+    }
 
     [PackedToolFact]
     public async Task packed_tool_opens_a_workspace_and_resolves_a_symbol()
@@ -42,7 +157,7 @@ public class PackedToolSmokeTests
                     Arguments =
                     [
                         "tool", "exec", "--source", source, "--yes", "--version", version, PackageId,
-                        "--", "--roots", MsBuildWorkspaceIntegrationTests.FixturesRoot,
+                        "--", "--roots", Path.GetDirectoryName(MsBuildWorkspaceIntegrationTests.SampleSlnf)!,
                     ],
                     EnvironmentVariables = new Dictionary<string, string?>
                     {

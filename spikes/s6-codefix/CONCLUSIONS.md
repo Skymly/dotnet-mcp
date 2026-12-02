@@ -1,6 +1,6 @@
 # Spike S6 结论：CodeFix 宿主技术路线
 
-验证环境：Roslyn **5.6.0**、`Microsoft.CodeAnalysis.CSharp.Features` + `VisualBasic.Features`、AdhocWorkspace、Windows、.NET 10。测试：`dotnet test` 于本目录（3/3 通过）。
+历史验证环境：Roslyn **5.6.0**、`Microsoft.CodeAnalysis.CSharp.Features` + `VisualBasic.Features`、AdhocWorkspace、Windows、.NET 10（3/3）。从 `spikes/s6-codefix` 运行：`dotnet test src/S6.Verification/S6.Verification.csproj -c Release`。
 
 ## 总览推荐
 

@@ -1,4 +1,7 @@
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
 
 namespace DotNetMcp.Tests;
 
@@ -118,23 +121,58 @@ public class P3ReadSideSeamTests
     [Fact]
     public async Task project_diagnostics_without_project_id_pages_across_projects()
     {
-        var root = CreateTempDir("root");
-        var solution = Path.Combine(root, "App.slnx");
-        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        var root = CreateTempDir("batch-diagnostics");
+        var solutionPath = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solutionPath, "<Solution></Solution>");
+        const string leftText = "public class Left { public MissingLeft Value; }";
+        const string rightText = "public class Right { public MissingRight Value; }";
+        var leftPath = Path.Combine(root, "Left.cs");
+        var rightPath = Path.Combine(root, "Right.cs");
+        await File.WriteAllTextAsync(leftPath, leftText);
+        await File.WriteAllTextAsync(rightPath, rightText);
         try
         {
-            await using var fx = new InProcessMcpFixture(
-                TrustedRoots.Create([root]),
-                FakeSolutionLoader.ImmediateWithVbAndCSharp(
-                    Path.Combine(root, "cs", "CsLib.csproj"),
-                    Path.Combine(root, "vb", "VbLib.vbproj")));
-            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
-            var result = await fx.Client.CallToolAsync(
-                "project_diagnostics",
-                new Dictionary<string, object?>());
-            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
-            var body = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(result);
-            Assert.NotNull(body.Items);
+            var loader = new FakeSolutionLoader(TimeSpan.Zero, () =>
+            {
+                var workspace = new AdhocWorkspace();
+                var solution = workspace.CurrentSolution;
+                foreach (var (name, text, path) in new[] { ("Left", leftText, leftPath), ("Right", rightText, rightPath) })
+                {
+                    var id = ProjectId.CreateNewId();
+                    solution = solution.AddProject(ProjectInfo.Create(id, VersionStamp.Create(), name, name,
+                            LanguageNames.CSharp, filePath: Path.Combine(root, name + ".csproj")))
+                        .WithProjectCompilationOptions(id, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                        .AddMetadataReference(id, MetadataReference.CreateFromFile(typeof(object).Assembly.Location))
+                        .AddDocument(DocumentId.CreateNewId(id), name + ".cs", SourceText.From(text), filePath: path);
+                }
+                Assert.True(workspace.TryApplyChanges(solution));
+                return new LoadedSolution(workspace, workspace.CurrentSolution, warnings: []);
+            });
+            await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]), loader);
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solutionPath);
+            var listed = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(listed).Projects;
+            var ids = projects.ToDictionary(p => p.Name, p => p.ProjectId);
+            var actual = new List<DiagnosticItemDto>();
+            string? cursor = null;
+            for (var i = 0; i < 10; i++)
+            {
+                var response = await fx.Client.CallToolAsync("project_diagnostics",
+                    new Dictionary<string, object?> { ["limit"] = 1, ["cursor"] = cursor });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(response);
+                actual.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+            }
+            Assert.Null(cursor);
+            var leftColumn = leftText.IndexOf("MissingLeft", StringComparison.Ordinal) + 1;
+            var rightColumn = rightText.IndexOf("MissingRight", StringComparison.Ordinal) + 1;
+            Assert.Equal(
+                new[] { ("CS0246", ids["Left"], (string?)leftPath, (int?)1, (int?)leftColumn, (int?)1, (int?)(leftColumn + "MissingLeft".Length)),
+                        ("CS0246", ids["Right"], (string?)rightPath, (int?)1, (int?)rightColumn, (int?)1, (int?)(rightColumn + "MissingRight".Length)) },
+                actual.Select(d => (d.Id, d.ProjectId, d.FilePath, d.Line, d.Column, d.EndLine, d.EndColumn)));
         }
         finally
         {

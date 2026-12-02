@@ -2,6 +2,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **繁體中文** | [日本語](README.ja.md)
 
+[![CI](https://github.com/Skymly/dotnet-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Skymly/dotnet-mcp/actions/workflows/ci.yml)
+[![NuGet](https://img.shields.io/nuget/v/Skymly.DotNetMcp?label=NuGet&logo=nuget)](https://www.nuget.org/packages/Skymly.DotNetMcp)
+[![GitHub Release](https://img.shields.io/github/v/release/Skymly/dotnet-mcp?label=Release)](https://github.com/Skymly/dotnet-mcp/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 面向 .NET 工作區的 MCP（Model Context Protocol）伺服器。為編碼代理提供**編譯器級精準**的符號導覽、原始碼產生器歸因、Avalonia/MAUI XAML 查詢，以及**受限的** Workspace Edit 表面（重新命名 / 診斷修正 / 程式碼重構）。它並非通用的檔案寫入工具、Shell 或 LSP 代理。
 
 NuGet 套件 ID：**`Skymly.DotNetMcp`**（CLI 命令：`dnmcp`）。需要 .NET 10+。
@@ -22,7 +27,7 @@ NuGet 套件 ID：**`Skymly.DotNetMcp`**（CLI 命令：`dnmcp`）。需要 .NET
 - Shell、處理序、HTTP 或套件下載工具
 - WPF / WinUI XAML
 - F# 原始碼產生器歸因（對 F# 控制代碼呼叫 `symbol_attribution` 會回傳 `GeneratorLanguageNotSupported`）、產生器查詢、動態叫用查詢、診斷修正或程式碼重構
-- 跨語言 F# 讀寫 —— F# 控制代碼只搜尋定義專案及其 F# 相依專案（或透過 `entireSolution` 搜尋每個 F# 專案）；C#/VB 取用端僅會列出名稱而不會搜尋，且具備 C#/VB 相依方的可見 F# 符號無法重新命名
+- 跨語言 F# 讀寫 —— F# 控制代碼只搜尋定義專案及其 F# 相依專案（或透過 `entireSolution` 搜尋每個 F# 專案）；C#/VB 取用端僅會列出名稱而不會搜尋，且具備 C#/VB 相依方的可見 F# 符號無法重新命名。若 F# 專案可能使用某個可見的 C#/VB 符號，該符號也無法重新命名。檢查範圍包括輸出參考和可能屬於該專案的組件副本。
 - 擷取方法（Extract-method） / 變更簽章（change-signature）介面
 - 安全開啟未受信任的儲存庫 —— `workspace_open` **會執行 MSBuild 求值與專案分析器/產生器**
 
@@ -34,6 +39,7 @@ NuGet 套件 ID：**`Skymly.DotNetMcp`**（CLI 命令：`dnmcp`）。需要 .NET
 在 Windows 上使用 `;` 分隔多個根路徑，亦可設定環境變數 `DOTNET_MCP_TRUSTED_ROOTS`。當兩者皆有設定時，啟動會使用其聯集，互不覆蓋。`--roots=path` 與 `--roots path` 相同；空值會遭拒絕。缺少或空白的根設定會以結束代碼 1 結束，並於 stderr 輸出一筆 JSON 物件（`error`、`message`、`suggestedAction`），而非堆疊追蹤。
 
 `Skymly.DotNetMcp` 已發布於 NuGet。首選透過 `dnx` 安裝執行；從原始碼建置或本機封裝亦可使用。
+從 MCP Registry 安裝時，請在 `DOTNET_MCP_TRUSTED_ROOTS` 填入受信任目錄的絕對路徑。Windows 以 `;` 分隔，Unix 以 `:` 分隔。
 
 ```bash
 dnx Skymly.DotNetMcp --yes -- --roots /path/to/repo
@@ -82,7 +88,7 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 僅限 stdio。為框架相依 .NET 工具；不需要 NativeAOT。
 
-典型代理迴圈：`workspace_open`（立即傳回）→ 輪詢 `workspace_status` 直到 `ready` → `symbol_resolve` → 導覽 / 歸因。大型解決方案建議優先使用 `.slnf` 或單一專案。若 `.slnf` 項目已在工作區中（重複項目，或先前項目已透過傳遞相依帶入的專案），會予以略過並記於載入警告，而不會導致開啟失敗。
+先檢查 `workspace_open` 傳回的原則錯誤。僅在 `loading` 時輪詢 `workspace_status`。進入 `ready` 後呼叫 `symbol_resolve`。若為 `failed`，請查看 `error`、`errorCode` 與 `suggestedAction`。若為 `cancelled`，請停止。若為 `idle`，請先開啟工作區。F# 控制代碼可直接查詢定義與參考，略過歸因。大型解決方案建議優先使用 `.slnf` 或單一專案。若 `.slnf` 項目已在工作區中（重複項目，或先前項目已透過傳遞相依帶入的專案），會予以略過並記於載入警告，而不會導致開啟失敗。
 
 代理接入設定請參閱 [`docs/agent-guidance.md`](docs/agent-guidance.md)，其中提供可直接貼入取用方儲存庫 `AGENTS.md` / `CLAUDE.md` 的片段——包含呼叫迴圈、1-based 位置模型與「先預覽後套用」的寫入規則。伺服器亦會在 initialize 回應的 `instructions` 中傳送相同簡述，並內建 `trace_symbol` / `safe_rename` 兩個 prompt 引導代理完成兩項核心工作流程。
 
@@ -96,7 +102,7 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 | Project | `project_diagnostics` · `project_list_generators` · `project_list_generated_sources` · `project_list_generator_diagnostics` · `project_list_dynamic_invocations` |
 | XAML | `xaml_resolve_class` · `xaml_list_xmlns` · `xaml_resolve_name` · `xaml_resolve_binding` · `xaml_diagnostics` |
 
-`diagnostics_list_fixes` 與 `symbol_list_refactorings` 會回傳 `epoch`。`fixIndex` 與 `refactoringIndex` 僅於該 `epoch` 內有效。當 `epoch` 推進後，預覽會失敗並回傳 `FixListEpochMismatch` 或 `RefactoringListEpochMismatch`，而非選取其他動作。
+`diagnostics_list_fixes` 與 `symbol_list_refactorings` 會傳回 `epoch` 以及每一列的 `actionId`。預覽時請傳入該列的索引（`fixIndex` 或 `refactoringIndex`）和 `actionId`。工作區世代或選取的操作變更時，預覽會傳回 `FixListEpochMismatch` 或 `RefactoringListEpochMismatch`。
 
 若程式碼動作提供者拋出例外狀況，`diagnostics_preview_fix` 與 `symbol_preview_refactoring` 仍會回傳 `FixApplyFailed` 或 `RefactoringApplyFailed`，但訊息會說明提供者拋出例外狀況，不同於未產生手寫變更的修正。Fix all 會以 `FixApplyFailed` 中止，而非略過該項目。
 
@@ -117,7 +123,7 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 重新命名的寫入集合為編譯器可見參考加上上述 `Exact` XAML 使用點。它不會改寫中繼資料名稱字串（例如 `GetTypeByMetadataName` 或 `ForAttributeWithMetadataName` 引數）、編譯器未繫結的簡短屬性名稱、XML 文件註解、註解或 PublicAPI 清單——這些依名稱比對的命中會回報於 `unverifiedMentions`（文件類別命中僅於設定 `includeDocMentions` 時列出），因此在假定重新命名已完整涵蓋前請先檢視該清單。
 
-所有含位置的輸出共用同一位置模型：`line` 與 `column` 皆為 1-based，欄位以 UTF-16 字碼單位計算（Tab 計為一欄），且 `endColumn` 為排除性右界——與編譯器列印的 `file(line,col)` 慣例相同。`start`/`length` 保留為用於切片的 UTF-16 位移量。無原始碼位置（`InMetadata`、`None`）會省略位置欄位；原始碼產生文件中的位置為產生文字內的座標。任一工具回報的位置皆可原封不動傳給下一個工具——例如 `project_diagnostics` 資料列的 `line`/`column`/`endLine`/`endColumn` 即是 `diagnostics_list_fixes` 與 `diagnostics_preview_fix` 的定位引數。
+所有含位置的輸出共用同一位置模型：`line` 與 `column` 皆為 1-based，欄位以 UTF-16 字碼單位計算（Tab 計為一欄），且 `endColumn` 為排除性右界——與編譯器列印的 `file(line,col)` 慣例相同。`start`/`length` 保留為用於切片的 UTF-16 位移量。無原始碼位置（`InMetadata`、`None`）會省略位置欄位；原始碼產生文件中的位置為產生文字內的座標。任一工具回報的位置皆可原封不動傳給下一個工具——例如 `project_diagnostics` 資料列的 `line`/`column`/`endLine`/`endColumn` 即是 `diagnostics_list_fixes` 與 `diagnostics_preview_fix` 的定位引數。診斷的 `start` 和 `length` 依擷取的原始碼計算。`#line` 不會改變這兩個位移。XAML 以 CR、LF、CRLF 為換行字元，合成診斷列可以省略位移。
 
 `symbol_attribution` 在宣告可用性與產生器身分之外提供第三軸資訊：在根符號及每個成員上的 `triggers[]` 會指明觸發產生成員的手寫程式碼——由編譯器繫結的 `PartialDefinition` 對應項（C# 與 VB）、`Attribute` 宣告（如 `[ObservableProperty]`、`[RelayCommand]` 或 `[JsonSerializable]`），或透過 XAML 使用索引解析的 `XamlElement`（`x:Name` 欄位或 `x:Class` 文件根）。每個觸發器包含 `confidence`（編譯器繫結證據為 `Exact`，唯一名稱反向慣例查詢為 `Convention`）、統一位置四元組、`detail`，以及針對程式碼觸發器可透過 `symbol_summary` 重新解析的 `handle`。手寫符號傳回 `triggers: []`；若產生成員的產生器不符合任何規則且無 partial 對應項，則傳回 `triggers: []` 與 `triggerMessage`，而非猜測位置。
 
@@ -132,7 +138,11 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 1. **受信任根（Trusted roots）** —— 每個路徑皆會進行標準化解析（包含父級重解析點）。無法解析的連結會採 fail-closed 拒絕。已載入的專案圖與套用寫入路徑皆會再次檢查。透過 `--roots` / `--roots=path` 或 `DOTNET_MCP_TRUSTED_ROOTS` 設定；同時設定時取聯集。路徑比較在 Windows 忽略大小寫，於 Linux 與 macOS 則區分大小寫（包含預設不區分大小寫的 macOS 磁碟區，因此請使用與設定根相同的大小寫）。啟動設定失敗時於 stderr 輸出 `TrustedRootsConfigurationFailed`，而非堆疊追蹤。
 2. **開啟即執行** —— 載入解決方案會執行 MSBuild 以及所參考的分析器 / 原始碼產生器。切勿將此伺服器指向不受信任的目錄樹。`.slnf` 專案項目會在 MSBuild 開啟前先行檢查；`.sln` / `.slnx` / 單一專案圖會在載入後檢查，因此超出受信任根的 `ProjectReference` 會先經過求值才被拒絕。已載入的文件與分析器參考亦可能解析於工具鏈根目錄下——NuGet 套件快取與 dotnet 安裝目錄——因為像 xunit v3 等套件會從套件快取注入來源至編譯中，且建置本來就會執行這些目錄下的程式碼；專案路徑與整個寫入集合仍必須位於受信任根內。
+
+    繼承自上層目錄的 `.editorconfig` 和 `.globalconfig` 也須通過唯讀檢查。可將所需的設定目錄單獨加入受信任根目錄。
 3. **預設唯讀 + 具名寫入** —— 僅提供重新命名 / 診斷修正 / 重構的預覽與套用。無通用寫入、命令或網路工具。套用時若文件無 BOM 且非有效 UTF-8，將拒絕並不會寫入（`SourceEncodingRefused`）。
+
+    寫入前會透過同一個檔案控制代碼核對原始位元組，保留編碼和 BOM。發佈快照前會重新檢查路徑。若偵測到並行修改，會嘗試復原本次寫入。若傳回 `WorkspaceEditRollbackIncomplete`，請檢查列出的路徑、重新開啟工作區並產生新預覽。
 4. **稽核** —— 本機處理序日誌（stdio 下輸出至 stderr）。僅記錄工具名稱與路徑中繼資料；不含原始碼文字；無遙測。可使用 `DOTNET_MCP_AUDIT=0` 停用。記錄組態僅讀取環境變數與伺服器自身安裝目錄，不會讀取 MCP 用戶端啟動伺服器所在目錄的 `appsettings.json`，以避免已開啟的儲存庫竄改格式或靜默稽核日誌。
 
 請參閱 [ADR-0004](docs/adr/0004-security-and-path-policy.md)。
@@ -151,9 +161,11 @@ dotnet tool exec --source ./artifacts --yes Skymly.DotNetMcp -- --roots /path/to
 
 文件範圍 Fix all 最多套用 32 項修正。專案範圍 Fix all 亦會在固定套用上限（預設 64 項）處停止。這兩項套用上限皆非環境變數。
 
-`0` 代表預算已耗盡——列表工具會立即回傳截斷頁面（可能為空）與 `nextCursor`，且專案 Fix all 會使預覽失敗；`symbol_find_references` 與 `symbol_find_callers` 仍會完成目前文件（而 `symbol_find_references` 會於其 XAML 通道完成目前專案）以讓游標推進，因此頁面仍可能包含項目；負數或無法剖析的值會回退為預設值。
+`0` 表示預算已耗盡，專案層級的 Fix all 預覽會失敗。掃描工具可能先傳回空白頁。請使用相同的預算及 `nextCursor` 繼續查詢，直到沒有游標。進度依編譯階段、專案、文件、XML 元素或列位移推進，等候已開始的編譯可能超過單頁預算。
 
-`workspace_open` 永不阻擋 MCP 請求。未採用 MCP Tasks 的用戶端應輪詢 `workspace_status`。`workspace_status.watcher` 為 `ok`、`lost` 或 `off`；`lost` 代表檔案監視失敗並已嘗試重新啟動。詳情見 `spikes/s3-mcp-long-running/CONCLUSIONS.md`，該筆記區分了預研階段 `jobId` 形狀與無 `jobId` 的產品 DTO。
+`project_diagnostics` 與 `xaml_diagnostics` 的游標僅在目前的伺服器處理序內有效。伺服器重新啟動或游標狀態被回收後，請從第一頁重新查詢。單一狀態超過容量時會傳回 `SoftBudgetExceeded`，此時可指定專案或縮小 XAML 文件範圍。
+
+`workspace_open` 永不阻擋 MCP 請求。未採用 MCP Tasks 的用戶端僅在 `loading` 時輪詢 `workspace_status`。`workspace_status.watcher` 為 `ok`、`lost` 或 `off`；`lost` 代表檔案監視失敗並已嘗試重新啟動。詳情見 `spikes/s3-mcp-long-running/CONCLUSIONS.md`，該筆記區分了預研階段 `jobId` 形狀與無 `jobId` 的產品 DTO。
 
 ## 開發 / CI
 
