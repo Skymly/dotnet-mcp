@@ -32,7 +32,8 @@ public sealed class SymbolTools
     [McpServerTool(Name = "symbol_resolve", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description(
         "Resolve a C# / VB / F# symbol by name or FQN in the ready workspace and return a verifiable SymbolHandle " +
         "plus a lightweight summary (no member tree). 'Type.Member' names resolve members directly; " +
-        "optional projectId from workspace_list_projects disambiguates multi-TFM / multi-project hits.")]
+        "optional projectId from workspace_list_projects disambiguates multi-TFM / multi-project hits. " +
+        "An unscoped search cut short by its budget includes verified candidates and incompleteProjectIds.")]
     public async Task<CallToolResult> SymbolResolve(
         [Description("Type or member name / FQN (e.g. SampleLib.Calculator or Calculator.Clear); 'Type.Member' resolves the member.")]
         string name,
@@ -54,7 +55,17 @@ public sealed class SymbolTools
 
         if (error is not null)
         {
-            return McpToolEnvelope.ErrorResult(McpToolEnvelope.ToPolicyError(error));
+            var policyError = McpToolEnvelope.ToPolicyError(error);
+            if (error.PartialResolve is { } partial)
+            {
+                policyError = policyError with
+                {
+                    Candidates = partial.Candidates.Select(ToDto).ToArray(),
+                    IncompleteProjectIds = partial.IncompleteProjectIds,
+                };
+            }
+
+            return McpToolEnvelope.ErrorResult(policyError);
         }
 
         return McpToolEnvelope.OkResult(ToDto(success!));
@@ -71,7 +82,8 @@ public sealed class SymbolTools
         "(Avalonia .axaml, MAUI .xaml) resolve positions through the XAML usage index (ADR-0006): a covering " +
         "usage point — a binding segment, element/attribute name, x:Class/x:DataType/x:Name value, markup type, " +
         "or event-handler name — yields its target symbol with resolvedFrom=Reference and matched set to the " +
-        "usage span; a position outside every usage returns NoSymbolAtPosition, and a session without a wired " +
+        "usage span only when the receiver is verified; name-only Unverified matches return NoSymbolAtPosition. " +
+        "A position outside every usage returns NoSymbolAtPosition, and a session without a wired " +
         "XAML usage source still returns UnsupportedDocumentForPosition (use xaml_* tools). " +
         "Does not open buffers and never writes disk.")]
     public async Task<CallToolResult> SymbolResolveAt(
@@ -117,6 +129,14 @@ public sealed class SymbolTools
         if (!McpToolEnvelope.TryGetReadySession(_workspaceHost, out var session, out var notReady))
         {
             return notReady!;
+        }
+
+        if (line < 1 || column < 1)
+        {
+            return McpToolEnvelope.ErrorResult(McpToolEnvelope.ToPolicyError(
+                new InvalidPositionError(
+                    $"Position ({line},{column}) is invalid; lines and columns start at 1.",
+                    "Pass the 1-based line/column emitted by another tool for this document.")));
         }
 
         // ADR-0006: with a wired XAML usage source, .axaml/.xaml positions route
@@ -537,8 +557,9 @@ public sealed class SymbolTools
         "additional documents such as PublicAPI lists. Mentions are never written. A generated x:Name field is " +
         "renamed through its XAML value plus handwritten references; other SourceGenerator Origin is refused. " +
         "An F# preview covers the defining project plus " +
-        "its F# dependents; a visible F# symbol with C#/VB dependents is refused with " +
-        "FSharpCrossProjectRenameUnsupported. " +
+        "its F# dependents; visible F# symbols with C#/VB dependents and visible C#/VB symbols " +
+        "that may be used by F# projects are refused with FSharpCrossProjectRenameUnsupported, " +
+        "including potentially owned assembly copies. " +
         "There is no generic apply_edit / write / shell.")]
     public async Task<CallToolResult> SymbolPreviewRename(
         [Description("Handwritten C# / VB / F# SymbolHandle from symbol_resolve.")]
@@ -568,7 +589,10 @@ public sealed class SymbolTools
         var held = _workspaceEdit.Preview(new WorkspaceEditDraft(
             WorkspaceEditKind.RenamePreview,
             draft!.Documents.Select(d => new WorkspaceEditDocument(d.Path, d.OldText, d.NewText)).ToArray(),
-            draft.InvalidatedHandles));
+            draft.InvalidatedHandles)
+        {
+            AffectedProjectIds = session.GetAffectedProjectIds(draft.Documents.Select(static d => d.Path)),
+        }, session.Epoch);
         if (held.Error is not null)
         {
             return McpToolEnvelope.ErrorResult(held.Error);
@@ -583,6 +607,7 @@ public sealed class SymbolTools
             NewName = draft.NewName,
             Documents = ToDocumentDtos(held.Value.Documents),
             InvalidatedHandles = held.Value.InvalidatedHandles,
+            AffectedProjectIds = held.Value.AffectedProjectIds,
             UnverifiedXamlMentions = draft.UnverifiedXamlMentions is { Count: > 0 } mentions
                 ? mentions.Select(static m => new UnverifiedXamlMentionDto
                 {
@@ -613,7 +638,8 @@ public sealed class SymbolTools
     [McpServerTool(Name = "symbol_apply_rename", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description(
         "Apply a still-valid C# / VB / F# rename preview. Writes only the documents listed in that preview — " +
         "handwritten sources plus any registered XAML documents the preview sliced — all of which " +
-        "must already exist inside a trusted root. Uses WriteSuppression and advances the workspace Epoch. " +
+        "must already exist inside a trusted root. Advances the workspace Epoch and returns affectedProjectIds " +
+        "for targeted project_diagnostics checks. " +
         "There is no apply path that skips preview. Refuses with SourceEncodingRefused, and writes nothing, when a listed document has no BOM and is not valid UTF-8. Not a generic write / patch / shell tool.")]
     public Task<CallToolResult> SymbolApplyRename(
         [Description("previewId from symbol_preview_rename (current Epoch, unexpired).")]
@@ -628,7 +654,7 @@ public sealed class SymbolTools
             return Task.FromResult(notReady!);
         }
 
-        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RenamePreview);
+        var applied = _workspaceEdit.Apply(previewId, WorkspaceEditKind.RenamePreview, cancellationToken);
         if (applied.Error is not null)
         {
             return Task.FromResult(McpToolEnvelope.ErrorResult(applied.Error));
@@ -639,7 +665,8 @@ public sealed class SymbolTools
             PreviewId = applied.Value!.PreviewId,
             Epoch = applied.Value.Epoch,
             WrittenPaths = applied.Value.WrittenPaths,
-            InvalidatedHandles = applied.Value.InvalidatedHandles
+            InvalidatedHandles = applied.Value.InvalidatedHandles,
+            AffectedProjectIds = applied.Value.AffectedProjectIds
         }));
     }
 
@@ -701,6 +728,33 @@ public sealed class SymbolTools
         string? projectId,
         CancellationToken cancellationToken)
     {
+        foreach (var project in session.Solution.Projects)
+        {
+            if (!string.IsNullOrWhiteSpace(projectId) &&
+                !string.Equals(project.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var document = project.AdditionalDocuments.FirstOrDefault(d =>
+                d.FilePath is not null && PathPolicy.Comparer.Equals(d.FilePath, path));
+            if (document is null)
+            {
+                continue;
+            }
+
+            var text = await document.GetTextAsync(cancellationToken).ConfigureAwait(false);
+            if (line > text.Lines.Count)
+            {
+                return McpToolEnvelope.ErrorResult(McpToolEnvelope.ToPolicyError(
+                    new InvalidPositionError(
+                        $"Position ({line},{column}) is outside the document (lines 1..{text.Lines.Count}, columns start at 1).",
+                        "Pass the 1-based line/column emitted by another tool for this document.")));
+            }
+            column = Math.Min(column, text.Lines[line - 1].Span.Length + 1);
+            break;
+        }
+
         var usage = await xamlSource
             .FindAtPositionAsync(session, path, line, column, projectId, cancellationToken)
             .ConfigureAwait(false);
@@ -710,6 +764,14 @@ public sealed class SymbolTools
                 new NoSymbolAtPositionError(
                     $"No XAML usage covers position ({line},{column}) in '{path}'.",
                     "Point at a XAML usage span (a binding segment, element or attribute name, x:Class/x:DataType/x:Name value, markup type, or event-handler name) emitted by another tool.")));
+        }
+
+        if (usage.Confidence != XamlUsageConfidence.Exact)
+        {
+            return McpToolEnvelope.ErrorResult(McpToolEnvelope.ToPolicyError(
+                new NoSymbolAtPositionError(
+                    $"The XAML usage at position ({line},{column}) is Unverified; its receiver is not known.",
+                    "Resolve the receiver or use a verified XAML usage before requesting a SymbolHandle.")));
         }
 
         var matchedText = await XamlUsageSpanTextAsync(session, usage, cancellationToken)
@@ -985,5 +1047,3 @@ public sealed class SymbolTools
         InteropKind = summary.InteropKind
     };
 }
-
-

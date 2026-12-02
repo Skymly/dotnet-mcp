@@ -16,5 +16,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\S2.Core\S2.Core.csproj" />
+    <ProjectReference Include="..\S2.Bench\S2.Bench.csproj" />
   </ItemGroup>
 </Project>

@@ -28,7 +28,19 @@ public sealed partial class RoslynLanguageAdapter
             return (null, error);
         }
 
-        if (symbol!.DeclaringSyntaxReferences.Length == 0)
+        var references = symbol!.DeclaringSyntaxReferences.ToList();
+        if (symbol is IMethodSymbol method)
+        {
+            if (method.PartialDefinitionPart is { } definition) references.AddRange(definition.DeclaringSyntaxReferences);
+            if (method.PartialImplementationPart is { } implementation) references.AddRange(implementation.DeclaringSyntaxReferences);
+        }
+        else if (symbol is IPropertySymbol property)
+        {
+            if (property.PartialDefinitionPart is { } definition) references.AddRange(definition.DeclaringSyntaxReferences);
+            if (property.PartialImplementationPart is { } implementation) references.AddRange(implementation.DeclaringSyntaxReferences);
+        }
+
+        if (references.Count == 0)
         {
             return (null, SourceUnavailable(symbol));
         }
@@ -37,7 +49,7 @@ public sealed partial class RoslynLanguageAdapter
         var generated = new List<SymbolSourceSlice>();
         var seen = new HashSet<(SyntaxTree Tree, int Start)>();
         var texts = new Dictionary<SyntaxTree, string>();
-        foreach (var reference in symbol.DeclaringSyntaxReferences)
+        foreach (var reference in references)
         {
             var node = await reference.GetSyntaxAsync(cancellationToken).ConfigureAwait(false);
             var declaration = DeclarationNodeFor(node);

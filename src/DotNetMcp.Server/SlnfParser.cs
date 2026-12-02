@@ -46,7 +46,7 @@ public static class SlnfParser
         var baseDir = Path.GetDirectoryName(Path.GetFullPath(slnfPath))
             ?? throw new InvalidOperationException("Cannot resolve .slnf directory.");
 
-        var solutionRelative = document.Solution!.Path;
+        var solutionRelative = FilterPath(document.Solution!.Path);
         var solutionDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(baseDir, solutionRelative)))
             ?? baseDir;
 
@@ -58,11 +58,14 @@ public static class SlnfParser
                 continue;
             }
 
-            results.Add(Path.GetFullPath(Path.Combine(solutionDir, relative)));
+            results.Add(Path.GetFullPath(Path.Combine(solutionDir, FilterPath(relative))));
         }
 
         return results;
     }
+
+    private static string FilterPath(string path) =>
+        path.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
 }
 
 public sealed class SlnfDocument

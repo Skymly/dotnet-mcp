@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
@@ -8,6 +10,8 @@ namespace DotNetMcp.Core;
 
 public sealed partial class RoslynLanguageAdapter
 {
+    private static readonly ConditionalWeakTable<Compilation, DiagnosticProjection> SmallDiagnosticLists = new();
+
     public async Task<(ProjectDiagnosticsResult? Success, SymbolQueryError? Error)> GetProjectDiagnosticsAsync(
         IWorkspaceSession session,
         string projectId,
@@ -16,12 +20,8 @@ public sealed partial class RoslynLanguageAdapter
         TimeSpan? softBudget = null,
         CancellationToken cancellationToken = default)
     {
-        var project = session.Solution.Projects
-            .Where(p => OwnsProject(p))
-            .FirstOrDefault(p =>
-                string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase));
-
-        if (project is null)
+        var project = LanguageAdapters.FindProjectById(session.Solution, projectId);
+        if (project is null || !OwnsProject(project))
         {
             return (null, new ProjectNotFoundError(
                 $"No project with projectId '{projectId}' is in the ready workspace.",
@@ -30,16 +30,15 @@ public sealed partial class RoslynLanguageAdapter
 
         var epoch = session.Epoch;
         var pageLimit = ClampLimit(limit);
-        if (!SoftBudgetPage.TryReadOffset(
-                cursor,
-                epoch,
-                "project_diagnostics",
-                projectId,
-                out var offset,
-                out var cursorError))
+        const string tool = "project_diagnostics";
+        if (!SoftBudgetPage.TryReadScan(cursor, epoch, tool, projectId, out var stage,
+                out var unitIndex, out var offset, out var child, out var state, out var cursorError))
         {
             return (null, cursorError);
         }
+        if (unitIndex != 0 || child is not null || state is not null ||
+            (cursor is not null && stage is not (1 or 2)))
+            return (null, SoftBudgetPage.PastEnd(tool, "the project diagnostics scan"));
 
         // Structural degraded signals (issues #560 / #566): computed before the
         // compile budget so a budget-hit page still carries them.
@@ -50,33 +49,34 @@ public sealed partial class RoslynLanguageAdapter
         Compilation? compilation;
         using (var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            if (budget <= TimeSpan.Zero)
+            if (stage != 1 && budget <= TimeSpan.Zero)
             {
                 budgetCts.Cancel();
             }
-            else
+            else if (stage != 1)
             {
                 budgetCts.CancelAfter(budget);
             }
 
             try
             {
-                compilation = await session.GetCompilationAsync(project.Id, budgetCts.Token)
+                compilation = await session.GetCompilationAsync(project.Id, stage == 1 ? cancellationToken : budgetCts.Token)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budgetCts.IsCancellationRequested)
             {
                 return (new ProjectDiagnosticsResult(
                     SoftBudgetPage.Finish(
                         Array.Empty<DiagnosticItem>(),
                         moreItems: true,
                         budgetHit: true,
-                        () => MemberPageCursor.Encode(epoch, offset, "project_diagnostics", projectId),
+                        () => ScanPageCursor.Encode(epoch, tool, projectId, 1, 0, offset),
                         "project_diagnostics",
                         "Project has no error or warning diagnostics."),
                     MissingMetadataDiagnosticCount: 0,
                     UnmaterializedProjectReferences: unmaterializedReferences,
-                    UnresolvedAnalyzerReferences: unresolvedAnalyzers), null);
+                    UnresolvedAnalyzerReferences: unresolvedAnalyzers,
+                    CompilationPending: true), null);
             }
             catch (InvalidOperationException ex)
             {
@@ -93,8 +93,34 @@ public sealed partial class RoslynLanguageAdapter
                 "Retry project_diagnostics; if it keeps failing, call workspace_list_projects and confirm the projectId."));
         }
 
-        var projectIdString = project.Id.Id.ToString("D");
-        var diagnostics = compilation.GetDiagnostics(cancellationToken)
+        var projection = ReadCompilerDiagnostics(compilation, project.Id, cancellationToken);
+        var diagnostics = projection.Items;
+
+        if (offset > diagnostics.Count)
+            return (null, SoftBudgetPage.PastEnd(tool, "the diagnostics list"));
+        var slice = diagnostics.Skip(offset).Take(pageLimit).ToList();
+        var next = offset + slice.Count;
+        var page = SoftBudgetPage.Finish(slice, next < diagnostics.Count, false,
+            () => ScanPageCursor.Encode(epoch, tool, projectId, 2, 0, next), tool,
+            diagnostics.Count == 0 ? "Project has no error or warning diagnostics." : "Diagnostics page complete.");
+        return (new ProjectDiagnosticsResult(
+            page, projection.MissingMetadataCount,
+            unmaterializedReferences, unresolvedAnalyzers), null);
+    }
+
+    private static DiagnosticProjection ReadCompilerDiagnostics(
+        Compilation compilation, ProjectId projectId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var culture = (CultureInfo.CurrentCulture, CultureInfo.CurrentUICulture);
+        if (SmallDiagnosticLists.TryGetValue(compilation, out var cached) &&
+            cached.ProjectId == projectId && cached.Culture.Equals(culture))
+        {
+            return cached;
+        }
+
+        var projectIdString = projectId.Id.ToString("D");
+        var items = compilation.GetDiagnostics(cancellationToken)
             .Where(d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning)
             .Select(d => ToDiagnosticItem(d, projectIdString))
             .OrderBy(d => d.Id, StringComparer.Ordinal)
@@ -102,27 +128,24 @@ public sealed partial class RoslynLanguageAdapter
             .ThenBy(d => d.Line ?? -1)
             .ThenBy(d => d.Column ?? -1)
             .ThenBy(d => d.Message, StringComparer.Ordinal)
-            .ToList();
+            .ToArray();
+        var projection = new DiagnosticProjection(projectId, culture, items, MissingMetadataDiagnostics.CountIn(items));
 
-        var (page, pageError) = SoftBudgetPage.Page(
-            diagnostics,
-            epoch,
-            budgetHit: false,
-            cursor,
-            pageLimit,
-            "project_diagnostics",
-            projectId,
-            "Project has no error or warning diagnostics.",
-            "Diagnostics page complete.",
-            "the diagnostics list");
-        return page is null
-            ? (null, pageError)
-            : (new ProjectDiagnosticsResult(
-                page,
-                MissingMetadataDiagnostics.CountIn(diagnostics),
-                unmaterializedReferences,
-                unresolvedAnalyzers), null);
+        // A compilation can stay warm for a long time. Retain at most one
+        // small projection and continue reporting live reference evidence separately.
+        if (items.Length <= MaxMemberPageLimit)
+        {
+            SmallDiagnosticLists.AddOrUpdate(compilation, projection);
+        }
+
+        return projection;
     }
+
+    private sealed record DiagnosticProjection(
+        ProjectId ProjectId,
+        (CultureInfo Culture, CultureInfo UICulture) Culture,
+        IReadOnlyList<DiagnosticItem> Items,
+        int MissingMetadataCount);
 
     private static DiagnosticItem ToDiagnosticItem(Diagnostic diagnostic, string projectId)
     {
@@ -149,7 +172,9 @@ public sealed partial class RoslynLanguageAdapter
             Column: column,
             EndLine: endLine,
             EndColumn: endColumn,
-            ProjectId: projectId);
+            ProjectId: projectId,
+            Start: location.IsInSource ? location.SourceSpan.Start : null,
+            Length: location.IsInSource ? location.SourceSpan.Length : null);
     }
 
 }

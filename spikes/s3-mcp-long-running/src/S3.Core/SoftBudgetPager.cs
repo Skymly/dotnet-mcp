@@ -20,10 +20,12 @@ public static class SoftBudgetPager
         var items = new List<string>();
         var spent = TimeSpan.Zero;
         var index = start;
+        var budgetReached = false;
         while (index < totalItems && items.Count < pageSize)
         {
             if (spent + simulatedItemCost > budget && items.Count > 0)
             {
+                budgetReached = true;
                 break;
             }
 
@@ -38,9 +40,9 @@ public static class SoftBudgetPager
             Items = items,
             Truncated = truncated,
             NextCursor = truncated ? index.ToString() : null,
-            Message = truncated
-                ? $"Soft budget reached after {items.Count} item(s). Pass nextCursor to continue; do not retry from scratch."
-                : $"Returned {items.Count} item(s); complete."
+            Message = !truncated
+                ? $"Returned {items.Count} item(s); complete."
+                : $"{(budgetReached ? "Soft budget reached" : "Page size reached")} after {items.Count} item(s). Pass nextCursor to continue; do not retry from scratch."
         };
     }
 

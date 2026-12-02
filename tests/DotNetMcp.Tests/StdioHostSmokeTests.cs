@@ -1,14 +1,111 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.Cryptography;
 using DotNetMcp.Server;
 using ModelContextProtocol.Client;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class StdioHostSmokeTests
 {
+    private readonly ITestOutputHelper output;
+
+    public StdioHostSmokeTests(ITestOutputHelper output)
+    {
+        this.output = output;
+    }
+
     // Shorter than WorkspaceReady.DefaultTimeout so a missing line fails with its own message
     // instead of surfacing as a cancelled wait.
     private static readonly TimeSpan StderrLineTimeout = TimeSpan.FromSeconds(10);
+
+    [Fact]
+    public async Task stdio_workspace_open_preserves_restored_project_bytes_and_analyzer()
+    {
+        var root = Directory.CreateTempSubdirectory("dotnet-mcp-build-time-analyzer-").FullName;
+        try
+        {
+            var project = Path.Combine(root, "App.csproj");
+            File.Copy(
+                typeof(CustomGenerator.MarkerGenerator).Assembly.Location,
+                Path.Combine(root, "CustomGenerator.dll"));
+            await File.WriteAllTextAsync(project, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <Target Name="AddRuntimeAnalyzers" BeforeTargets="CoreCompile">
+                    <ItemGroup><Analyzer Include="$(MSBuildProjectDirectory)/CustomGenerator.dll" /></ItemGroup>
+                  </Target>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Consumer.cs"), "public class Consumer { }");
+
+            var feed = Directory.CreateDirectory(Path.Combine(root, "empty-feed")).FullName;
+            var restore = new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                ArgumentList = { "restore", project, "--source", feed, "-p:NuGetAudit=false", "--nologo" },
+            };
+            using (var process = Process.Start(restore)!)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(WorkspaceReady.MsBuildTimeout);
+                Assert.True(process.ExitCode == 0, (await stdout) + (await stderr));
+            }
+
+            var before = await File.ReadAllBytesAsync(project);
+            using var timeout = new CancellationTokenSource(WorkspaceReady.MsBuildTimeout);
+            await using var client = await ConnectAsync(root, timeout.Token);
+            var open = await client.CallToolAsync(
+                "workspace_open",
+                new Dictionary<string, object?> { ["path"] = project },
+                cancellationToken: timeout.Token);
+            Assert.True(open.IsError is not true, InProcessMcpFixture.TextOf(open));
+
+            WorkspaceStatusDto status;
+            do
+            {
+                var poll = await client.CallToolAsync(
+                    "workspace_status",
+                    new Dictionary<string, object?>(),
+                    cancellationToken: timeout.Token);
+                Assert.True(poll.IsError is not true, InProcessMcpFixture.TextOf(poll));
+                status = InProcessMcpFixture.Deserialize<WorkspaceStatusDto>(poll);
+                if (status.Phase is not ("ready" or "failed" or "cancelled"))
+                {
+                    await Task.Delay(25, timeout.Token);
+                }
+            } while (status.Phase is not ("ready" or "failed" or "cancelled"));
+
+            Assert.True(status.Phase == "ready",
+                $"workspace {status.Phase}: error={status.Error} message={status.Message}");
+            var after = await File.ReadAllBytesAsync(project);
+            output.WriteLine($"before={before.Length}:{Convert.ToHexString(SHA256.HashData(before))} after={after.Length}:{Convert.ToHexString(SHA256.HashData(after))}");
+            Assert.Equal(before, after);
+
+            var list = await client.CallToolAsync(
+                "workspace_list_projects",
+                new Dictionary<string, object?>(),
+                cancellationToken: timeout.Token);
+            Assert.True(list.IsError is not true, InProcessMcpFixture.TextOf(list));
+            var id = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(list).Projects).ProjectId;
+            var result = await client.CallToolAsync(
+                "project_list_generators",
+                new Dictionary<string, object?> { ["projectId"] = id },
+                cancellationToken: timeout.Token);
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            Assert.Contains(
+                InProcessMcpFixture.Deserialize<ProjectListGeneratorsResultDto>(result).Generators,
+                g => g.TypeFullName == "CustomGenerator.MarkerGenerator");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 
     [Fact]
     public async Task stdio_server_advertises_agent_instructions_on_initialize()

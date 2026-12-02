@@ -1,10 +1,167 @@
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
 
 namespace DotNetMcp.Tests;
 
 public class ProjectDiagnosticsSeamTests
 {
+    [Fact]
+    public async Task batch_zero_budget_resumes_multistage_child_cursor_to_completion()
+    {
+        var loaded = FakeSolutionLoader.CreateDiagnosticsLoaded(@"C:\fake\BrokenLib.csproj");
+        using var session = new BlockingDiagnosticsSession(loaded.Solution);
+        var service = new DiagnosticQueryService();
+        var projectId = loaded.Solution.Projects.Single().Id.Id.ToString("D");
+        try
+        {
+            var (first, firstError) = await service.GetProjectDiagnosticsAsync(
+                session, "", limit: 1, softBudget: TimeSpan.Zero);
+            Assert.Null(firstError);
+            Assert.Empty(first!.Page.Items);
+            Assert.True(first.Page.Truncated);
+            Assert.True(ScanPageCursor.TryDecode(first.Page.NextCursor, out _, out _, out _, out _, out var projectIndex,
+                out _, out var child, out _, out _));
+            Assert.Equal(0, projectIndex);
+            Assert.True(ScanPageCursor.TryDecode(child, out _, out _, out var childQuery, out var childStage,
+                out _, out var childOffset, out _, out _, out _));
+            Assert.Equal((projectId, 1, 0), (childQuery, childStage, childOffset));
+            await session.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var waiting = service.GetProjectDiagnosticsAsync(
+                session, "", limit: 1, cursor: first.Page.NextCursor, softBudget: TimeSpan.Zero);
+            Assert.False(waiting.IsCompleted);
+            session.Release.SetResult();
+            var (second, secondError) = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(secondError);
+            Assert.Single(second!.Page.Items);
+            Assert.True(ScanPageCursor.TryDecode(second.Page.NextCursor, out _, out _, out _, out _, out projectIndex,
+                out _, out child, out _, out _));
+            Assert.Equal(0, projectIndex);
+            Assert.True(ScanPageCursor.TryDecode(child, out _, out _, out childQuery, out childStage,
+                out _, out childOffset, out _, out _, out _));
+            Assert.Equal((projectId, 2, 1), (childQuery, childStage, childOffset));
+            var (baseline, baselineError) = await service.GetProjectDiagnosticsAsync(session, projectId, limit: 100);
+            Assert.Null(baselineError);
+            var actual = new List<DiagnosticItem>(second.Page.Items);
+            var cursor = second.Page.NextCursor;
+            for (var i = 0; i < 20 && cursor is not null; i++)
+            {
+                var (page, error) = await service.GetProjectDiagnosticsAsync(
+                    session, "", limit: 1, cursor: cursor, softBudget: TimeSpan.Zero);
+                Assert.Null(error);
+                actual.AddRange(page!.Page.Items);
+                cursor = page.Page.NextCursor;
+                if (page.Page.Truncated) Assert.NotNull(cursor);
+            }
+            Assert.Null(cursor);
+            Assert.Equal(baseline!.Page.Items, actual);
+            Assert.Equal(1, session.FactoryCalls);
+        }
+        finally
+        {
+            session.Release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task project_diagnostics_batch_with_zero_budget_finishes_fsharp_project()
+    {
+        var root = CreateTempDir("batch-fsharp");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]), FakeSolutionLoader.ImmediateWithFsharpDiagnostics(),
+                softBudgetOptions: new SoftBudgetOptions
+                {
+                    SingleProjectCompile = TimeSpan.Zero,
+                    BatchDiagnostics = TimeSpan.Zero
+                });
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var projectsResult = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+            var projectId = Assert.Single(InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(projectsResult).Projects).ProjectId;
+            var all = new List<DiagnosticItemDto>();
+            string? cursor = null;
+            var cursors = new HashSet<string>();
+            for (var i = 0; i < 30; i++)
+            {
+                var result = await fx.Client.CallToolAsync("project_diagnostics",
+                    new Dictionary<string, object?> { ["limit"] = 1, ["cursor"] = cursor });
+                Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+                var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(result);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+                if (!page.Truncated) break;
+                Assert.NotNull(cursor);
+                Assert.True(cursors.Add(cursor));
+            }
+            Assert.Null(cursor);
+            Assert.True(all.Count >= 3);
+            Assert.All(all, item => Assert.Equal(projectId, item.ProjectId));
+            Assert.Equal(all.Count, all.DistinctBy(item =>
+                (item.Id, item.Message, item.FilePath, item.Line, item.Column, item.EndLine, item.EndColumn)).Count());
+            Assert.Contains(all, item => item.Id == "FS0001");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task scoped_diagnostics_resume_inflight_compile_with_same_zero_budget()
+    {
+        var loaded = FakeSolutionLoader.CreateDiagnosticsLoaded(@"C:\fake\BrokenLib.csproj");
+        using var session = new BlockingDiagnosticsSession(loaded.Solution);
+        var projectId = loaded.Solution.Projects.Single().Id.Id.ToString("D");
+        var service = new DiagnosticQueryService();
+        var (first, error) = await service.GetProjectDiagnosticsAsync(session, projectId, softBudget: TimeSpan.Zero);
+        Assert.Null(error);
+        Assert.True(first!.Page.Truncated);
+        Assert.Empty(first.Page.Items);
+        await session.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var continuation = service.GetProjectDiagnosticsAsync(session, projectId,
+            cursor: first.Page.NextCursor, softBudget: TimeSpan.Zero);
+        Assert.False(continuation.IsCompleted);
+        Assert.Equal(1, session.FactoryCalls);
+        session.Release.SetResult();
+        var (second, secondError) = await continuation.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(secondError);
+        Assert.NotEmpty(second!.Page.Items);
+        Assert.Equal(1, session.FactoryCalls);
+    }
+
+    [Fact]
+    public async Task scoped_roslyn_zero_budget_eventually_reports_all_diagnostics_once()
+    {
+        var loaded = FakeSolutionLoader.CreateDiagnosticsLoaded(@"C:\fake\BrokenLib.csproj");
+        using var session = new WorkspaceSession(loaded, epoch: 1);
+        var projectId = loaded.Solution.Projects.Single().Id.Id.ToString("D");
+        var service = new DiagnosticQueryService();
+        var (baseline, baselineError) = await service.GetProjectDiagnosticsAsync(session, projectId, limit: 100);
+        Assert.Null(baselineError);
+        var expected = baseline!.Page.Items;
+        var actual = new List<DiagnosticItem>();
+        var cursors = new HashSet<string>();
+        string? cursor = null;
+        for (var i = 0; i < 20; i++)
+        {
+            var (result, error) = await service.GetProjectDiagnosticsAsync(session, projectId, limit: 1,
+                cursor: cursor, softBudget: TimeSpan.Zero);
+            Assert.Null(error);
+            actual.AddRange(result!.Page.Items);
+            cursor = result.Page.NextCursor;
+            if (!result.Page.Truncated) break;
+            Assert.NotNull(cursor);
+            Assert.True(cursors.Add(cursor), "The scoped diagnostics cursor did not advance.");
+        }
+        Assert.Null(cursor);
+        Assert.Equal(expected, actual);
+    }
+
     [Fact]
     public async Task project_diagnostics_errors_with_workspace_not_ready_while_loading()
     {
@@ -152,6 +309,29 @@ public class ProjectDiagnosticsSeamTests
         {
             TryDelete(root);
         }
+    }
+
+    [Fact]
+    public async Task batch_project_diagnostics_pages_through_all_roslyn_diagnostics()
+    {
+        await using var loaded = FakeSolutionLoader.CreateDiagnosticsLoaded(@"C:\fake\BrokenLib.csproj");
+        var project = loaded.Solution.Projects.Single();
+        var source = string.Join("\n", Enumerable.Range(1, 120).Select(i => $"#warning Diagnostic {i}"));
+        var solution = loaded.Solution.WithDocumentText(project.Documents.Single().Id, SourceText.From(source));
+        using var session = new WorkspaceSession(loaded, epoch: 1, solution: solution);
+        var service = new DiagnosticQueryService();
+
+        var (first, firstError) = await service.GetProjectDiagnosticsAsync(session, projectId: "", limit: 100);
+        Assert.Null(firstError);
+        Assert.Equal(100, first!.Page.Items.Count);
+        Assert.True(first.Page.Truncated);
+        Assert.NotNull(first.Page.NextCursor);
+
+        var (second, secondError) = await service.GetProjectDiagnosticsAsync(
+            session, projectId: "", limit: 100, cursor: first.Page.NextCursor);
+        Assert.Null(secondError);
+        Assert.False(second!.Page.Truncated);
+        Assert.Equal(Enumerable.Range(1, 120), first.Page.Items.Concat(second.Page.Items).Select(item => item.Line!.Value));
     }
 
     [Fact]
@@ -813,6 +993,30 @@ public class ProjectDiagnosticsSeamTests
         Assert.Contains("SourceGen.Generators.dll", analyzer, StringComparison.Ordinal);
         Assert.Contains(result.Page.Items, d => d.ProjectId ==
             loaded.Solution.Projects.Single(p => p.Name == "CleanLib").Id.Id.ToString("D"));
+    }
+
+    private sealed class BlockingDiagnosticsSession(Solution solution) : IWorkspaceSession
+    {
+        private readonly CompilationLru _cache = new(1);
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int FactoryCalls { get; private set; }
+        public long Epoch => 1;
+        public Solution Solution { get; } = solution;
+        public FSharpWorkspaceSnapshot FSharpSnapshot { get; } = new(1, []);
+        public Task<Compilation> GetCompilationAsync(ProjectId id, CancellationToken cancellationToken = default) =>
+            _cache.GetOrAddAsync(Solution.GetProject(id)!, async (project, ct) =>
+            {
+                FactoryCalls++;
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+                return (await project.GetCompilationAsync(ct))!;
+            }, cancellationToken);
+        public Task<Compilation> GetCompilationWithoutGeneratedTreesAsync(ProjectId id, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+        public Task<DriverRunSnapshot> GetGeneratorRunResultAsync(ProjectId id, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+        public void Dispose() { }
     }
 
     private static string CreateTempDir(string label)

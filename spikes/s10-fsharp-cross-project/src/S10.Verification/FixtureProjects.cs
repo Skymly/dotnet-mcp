@@ -124,8 +124,8 @@ public static class Fixtures
             topDir,
             "FsTop",
             [("Top.fs", TopSource)],
-            [mid.ReferencedDllPath, lib.ReferencedDllPath],
-            [@"..\FsMid\FsMid.fsproj", @"..\FsLib\FsLib.fsproj"]);
+            [mid.ReferencedDllPath],
+            [@"..\FsMid\FsMid.fsproj"]);
         return (lib, mid, top);
     }
 

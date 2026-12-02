@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Rename;
@@ -11,6 +13,17 @@ public sealed partial class RoslynLanguageAdapter
     // Find-references paging lanes: stage 0 walks scoped documents, stage 1
     // walks the Exact XAML usage list once source hits are exhausted.
     private const int XamlReferencesStage = 1;
+    private readonly object _xamlReferenceGate = new();
+    private readonly Dictionary<(string Handle, bool Entire), XamlReferenceProgress> _xamlReferenceProgress = new();
+    private long? _xamlReferenceEpoch;
+    private const int MaxCachedFinderScopes = 16;
+    private static readonly ConditionalWeakTable<
+        Solution, ConcurrentDictionary<(ProjectId? DefiningProject, bool EntireSolution), IReadOnlyList<Document>>>
+        OrderedFinderScopes = new();
+    private static readonly ConditionalWeakTable<IReadOnlyList<Document>, string[]> XamlFinderProjects = new();
+    private static readonly ConditionalWeakTable<
+        Solution, ConcurrentDictionary<(long Epoch, string Handle), IReadOnlyList<(ISymbol Symbol, Project Project)>>>
+        ImplementationTargets = new();
 
     public async Task<(PagedResult<ImplementationItem>? Success, SymbolQueryError? Error)> FindImplementationsAsync(
         IWorkspaceSession session,
@@ -40,46 +53,8 @@ public sealed partial class RoslynLanguageAdapter
             return (null, cursorError);
         }
 
-        var found = new List<ISymbol>();
-        var implementations = await SymbolFinder
-            .FindImplementationsAsync(symbol!, session.Solution, cancellationToken: cancellationToken)
+        var ordered = await FindImplementationTargetsAsync(session, project!, symbol!, handle, cancellationToken)
             .ConfigureAwait(false);
-        found.AddRange(implementations);
-
-        if (symbol is INamedTypeSymbol named)
-        {
-            if (named.TypeKind is TypeKind.Class or TypeKind.Struct)
-            {
-                var derived = await SymbolFinder
-                    .FindDerivedClassesAsync(
-                        named,
-                        session.Solution,
-                        transitive: true,
-                        cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                found.AddRange(derived);
-            }
-
-            if (named.TypeKind == TypeKind.Interface)
-            {
-                var derivedIfaces = await SymbolFinder
-                    .FindDerivedInterfacesAsync(
-                        named,
-                        session.Solution,
-                        transitive: true,
-                        cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                found.AddRange(derivedIfaces);
-            }
-        }
-
-        var ordered = found
-            .Where(s => !SymbolEqualityComparer.Default.Equals(s, symbol))
-            .Select(s => (Symbol: s, Project: ProjectForSymbol(session.Solution, s, project!)))
-            .DistinctBy(m => (m.Project.Id.Id, SymbolKey(m.Symbol)))
-            .OrderBy(m => SymbolKey(m.Symbol), StringComparer.Ordinal)
-            .ThenBy(m => m.Project.Id.Id.ToString("D"), StringComparer.Ordinal)
-            .ToList();
 
         if (offset > ordered.Count)
         {
@@ -112,6 +87,69 @@ public sealed partial class RoslynLanguageAdapter
                 : "Implementation page complete."), null);
     }
 
+    private static async Task<IReadOnlyList<(ISymbol Symbol, Project Project)>> FindImplementationTargetsAsync(
+        IWorkspaceSession session, Project project, ISymbol symbol, string handle, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var solution = session.Solution;
+        var targets = ImplementationTargets.GetOrCreateValue(solution);
+        var key = (session.Epoch, handle);
+        if (targets.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var found = new List<ISymbol>();
+        var implementations = await SymbolFinder
+            .FindImplementationsAsync(symbol, solution, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        found.AddRange(implementations);
+        if (symbol is IMethodSymbol or IPropertySymbol or IEventSymbol
+            && symbol.ContainingType?.TypeKind == TypeKind.Class
+            && (symbol.IsVirtual || symbol.IsAbstract || symbol.IsOverride))
+        {
+            var overrides = await SymbolFinder
+                .FindOverridesAsync(symbol, session.Solution, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            found.AddRange(overrides);
+        }
+
+        if (symbol is INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } type)
+        {
+            var derived = await SymbolFinder.FindDerivedClassesAsync(type, solution, transitive: true,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            found.AddRange(derived);
+        }
+        else if (symbol is INamedTypeSymbol { TypeKind: TypeKind.Interface } iface)
+        {
+            var derived = await SymbolFinder.FindDerivedInterfacesAsync(iface, solution, transitive: true,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            found.AddRange(derived);
+        }
+
+        var ordered = found
+            .Where(s => !SymbolEqualityComparer.Default.Equals(s, symbol))
+            .Select(s => (Symbol: s, Project: ProjectForSymbol(solution, s, project, cancellationToken), Signature: HandleSignature(s)))
+            .DistinctBy(m => (m.Project.Id.Id, m.Signature))
+            .OrderBy(m => m.Signature, StringComparer.Ordinal)
+            .ThenBy(m => m.Project.Id.Id.ToString("D"), StringComparer.Ordinal)
+            .Select(static m => (m.Symbol, m.Project))
+            .ToArray();
+
+        // Retain small finished searches for repeated queries and continuation pages.
+        if (ordered.Length <= MaxMemberPageLimit)
+        {
+            if (targets.Count >= MaxCachedFinderScopes)
+            {
+                targets.Clear();
+            }
+
+            targets.TryAdd(key, ordered);
+        }
+
+        return ordered;
+    }
+
     public async Task<(PagedResult<HierarchyItem>? Success, SymbolQueryError? Error)> GetTypeHierarchyAsync(
         IWorkspaceSession session,
         string handle,
@@ -139,15 +177,17 @@ public sealed partial class RoslynLanguageAdapter
         var chain = new List<HierarchyItem>();
         for (var current = type.BaseType; current is not null; current = current.BaseType)
         {
-            var owner = ProjectForSymbol(session.Solution, current, project!);
-            var success = ToSuccess(owner, current);
+            var (owner, source) = await SourceOwnerAsync(session.Solution, project!, current, cancellationToken)
+                .ConfigureAwait(false);
+            var success = ToSuccess(owner, current, source);
             chain.Add(new HierarchyItem(HierarchyRelationKind.BaseType, success.Handle, success.Summary));
         }
 
         foreach (var iface in type.AllInterfaces.OrderBy(SymbolKey, StringComparer.Ordinal))
         {
-            var owner = ProjectForSymbol(session.Solution, iface, project!);
-            var success = ToSuccess(owner, iface);
+            var (owner, source) = await SourceOwnerAsync(session.Solution, project!, iface, cancellationToken)
+                .ConfigureAwait(false);
+            var success = ToSuccess(owner, iface, source);
             chain.Add(new HierarchyItem(HierarchyRelationKind.Interface, success.Handle, success.Summary));
         }
 
@@ -214,8 +254,8 @@ public sealed partial class RoslynLanguageAdapter
 
         var documents = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
             .ConfigureAwait(false);
-        var unsearched = await FinderScopeCoverage
-            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken)
+        var coverageDescription = await FinderScopeCoverage
+            .DescribeScopeAsync(solution, symbol!, documents, handle, cancellationToken, session.EvaluatedReferences)
             .ConfigureAwait(false);
 
         return await PageFinderHitsAsync<CallerLocationItem>(
@@ -229,7 +269,7 @@ public sealed partial class RoslynLanguageAdapter
                 pageLimit,
                 docIndex,
                 locOffset,
-                unsearched,
+                coverageDescription,
                 noun: "Caller",
                 async (scan, ct) =>
                 {
@@ -306,8 +346,8 @@ public sealed partial class RoslynLanguageAdapter
 
             var scoped = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
                 .ConfigureAwait(false);
-            var scopedUnsearched = await FinderScopeCoverage
-                .UnsearchedProjectsAsync(solution, symbol!, scoped, cancellationToken)
+            var scopedCoverageDescription = await FinderScopeCoverage
+                .DescribeScopeAsync(solution, symbol!, scoped, handle, cancellationToken, session.EvaluatedReferences)
                 .ConfigureAwait(false);
             return await PageXamlReferenceHitsAsync(
                     session,
@@ -318,8 +358,12 @@ public sealed partial class RoslynLanguageAdapter
                     scoped,
                     budget,
                     pageLimit,
+                    docIndex,
                     locOffset,
-                    scopedUnsearched,
+                    scopedCoverageDescription,
+                    [],
+                    Stopwatch.StartNew(),
+                    sourceWork: false,
                     cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -329,8 +373,8 @@ public sealed partial class RoslynLanguageAdapter
         var clock = Stopwatch.StartNew();
         var documents = await OrderedScopedDocumentsAsync(solution, project!, entireSolution, cancellationToken)
             .ConfigureAwait(false);
-        var unsearched = await FinderScopeCoverage
-            .UnsearchedProjectsAsync(solution, symbol!, documents, cancellationToken)
+        var coverageDescription = await FinderScopeCoverage
+            .DescribeScopeAsync(solution, symbol!, documents, handle, cancellationToken, session.EvaluatedReferences)
             .ConfigureAwait(false);
 
         var (slice, scanError) = await ScanFinderHitsAsync<ReferenceLocationItem>(
@@ -377,7 +421,7 @@ public sealed partial class RoslynLanguageAdapter
                     "symbol_find_references",
                     slice.Items.Count == 0 ? emptyMessage : completeMessage),
                 finished: false,
-                unsearched,
+                coverageDescription,
                 noun: "Reference"), null);
         }
 
@@ -392,42 +436,18 @@ public sealed partial class RoslynLanguageAdapter
                     "symbol_find_references",
                     slice.Items.Count == 0 ? emptyMessage : completeMessage),
                 finished: true,
-                unsearched,
+                coverageDescription,
                 noun: "Reference"), null);
         }
 
-        // Stage 1: Exact XAML usage points follow source hits on the same page.
-        var room = Math.Max(pageLimit - slice.Items.Count, 0);
-        var (xamlItems, xamlIncomplete) = await CollectXamlReferenceHitsAsync(
-                session,
-                symbol!,
-                xamlSource,
-                documents,
-                budget,
-                clock,
-                deliverableFloor: room - 1,
-                cancellationToken)
+        var progress = GetXamlReferenceProgress(session.Epoch, handle, entireSolution, create: true);
+        if (progress is null)
+            return (null, new StaleCursorError("XAML reference progress belongs to an older workspace epoch.",
+                "Call symbol_find_references again without a cursor."));
+        return await PageXamlReferenceHitsAsync(
+                session, symbol!, handle, entireSolution, xamlSource, documents, budget, pageLimit,
+                0, 0, coverageDescription, slice.Items, clock, sourceWork: documents.Count > 0, cancellationToken)
             .ConfigureAwait(false);
-        var taken = Math.Min(room, xamlItems.Count);
-        for (var i = 0; i < taken; i++)
-        {
-            slice.Items.Add(xamlItems[i]);
-        }
-
-        var moreXaml = xamlIncomplete || taken < xamlItems.Count;
-        return (ApplyScopeCoverage(
-            SoftBudgetPage.Finish(
-                slice.Items,
-                moreItems: moreXaml,
-                budgetHit: xamlIncomplete,
-                () => FindRefsPageCursor.Encode(
-                    session.Epoch, entireSolution, 0, taken,
-                    "symbol_find_references", handle, stage: XamlReferencesStage),
-                "symbol_find_references",
-                slice.Items.Count == 0 ? emptyMessage : completeMessage),
-            finished: !moreXaml,
-            unsearched,
-            noun: "Reference"), null);
     }
 
     private async Task<(PagedResult<ReferenceLocationItem>? Success, SymbolQueryError? Error)> PageXamlReferenceHitsAsync(
@@ -439,108 +459,152 @@ public sealed partial class RoslynLanguageAdapter
         IReadOnlyList<Document> documents,
         TimeSpan budget,
         int pageLimit,
+        int projectIndex,
         int locOffset,
-        IReadOnlyList<FinderScopeCoverage.UnsearchedProject> unsearched,
+        string? coverageDescription,
+        List<ReferenceLocationItem> page,
+        Stopwatch clock,
+        bool sourceWork,
         CancellationToken cancellationToken)
     {
-        var clock = Stopwatch.StartNew();
-        var (items, incomplete) = await CollectXamlReferenceHitsAsync(
-                session,
-                symbol,
-                xamlSource,
-                documents,
-                budget,
-                clock,
-                deliverableFloor: locOffset,
-                cancellationToken)
-            .ConfigureAwait(false);
-        if (locOffset > items.Count)
+        var progress = GetXamlReferenceProgress(
+            session.Epoch, handle, entireSolution, create: projectIndex == 0 && locOffset == 0);
+        if (progress is null)
         {
-            return (null, SoftBudgetPage.PastEnd("symbol_find_references", "the XAML usage list"));
+            return (null, new StaleCursorError("XAML reference progress is no longer available.",
+                "Call symbol_find_references again without a cursor."));
         }
-
-        var page = items.Skip(locOffset).Take(pageLimit).ToList();
-        var next = locOffset + page.Count;
-        var moreItems = next < items.Count || incomplete;
+        var projectIds = XamlFinderProjects.GetValue(documents, static scope => scope
+            .Select(static d => d.Project.Id.Id)
+            .Distinct()
+            .Select(static id => id.ToString("D"))
+            .Order(StringComparer.Ordinal)
+            .ToArray());
+        if (projectIndex > projectIds.Length || (projectIndex == projectIds.Length && locOffset != 0))
+            return (null, SoftBudgetPage.PastEnd("symbol_find_references", "the XAML project list"));
+        var target = XamlTargetFor(session, handle, symbol, cancellationToken);
+        var processed = false;
+        var budgetHit = false;
+        await progress.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            while (projectIndex < projectIds.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if ((processed || sourceWork) && clock.Elapsed >= budget)
+                {
+                    budgetHit = true;
+                    break;
+                }
+                if (projectIndex > progress.Projects.Count)
+                    return (null, SoftBudgetPage.PastEnd("symbol_find_references", "the XAML project list"));
+                if (projectIndex == progress.Projects.Count)
+                {
+                    var usages = await xamlSource.GetUsagesAsync(
+                        session, projectIds[projectIndex], cancellationToken).ConfigureAwait(false);
+                    var found = new List<ReferenceLocationItem>();
+                    foreach (var usage in usages)
+                    {
+                        if (usage.Confidence != XamlUsageConfidence.Exact || !target.Matches(usage)) continue;
+                        var key = (PositionPaths.Key(usage.FilePath), usage.Start, usage.Length, usage.Kind, usage.SymbolKey);
+                        if (progress.Seen.Add(key)) found.Add(ToXamlReferenceItem(usage));
+                    }
+                    progress.Projects.Add(found);
+                }
+                processed = true;
+                var items = progress.Projects[projectIndex];
+                if (locOffset > items.Count)
+                    return (null, SoftBudgetPage.PastEnd("symbol_find_references", "the XAML usage list"));
+                if (page.Count >= pageLimit && locOffset < items.Count) break;
+                var count = Math.Min(pageLimit - page.Count, items.Count - locOffset);
+                page.AddRange(items.Skip(locOffset).Take(count));
+                locOffset += count;
+                if (locOffset == items.Count)
+                {
+                    projectIndex++;
+                    locOffset = 0;
+                }
+                else break;
+            }
+        }
+        finally
+        {
+            progress.Gate.Release();
+        }
+        var moreItems = projectIndex < projectIds.Length;
         return (ApplyScopeCoverage(
             SoftBudgetPage.Finish(
                 page,
                 moreItems: moreItems,
-                budgetHit: incomplete,
+                budgetHit: budgetHit,
                 () => FindRefsPageCursor.Encode(
-                    session.Epoch, entireSolution, 0, next,
+                    session.Epoch, entireSolution, projectIndex, locOffset,
                     "symbol_find_references", handle, stage: XamlReferencesStage),
                 "symbol_find_references",
                 page.Count == 0
                     ? "No references found in the selected scope."
                     : "Reference page complete."),
             finished: !moreItems,
-            unsearched,
+            coverageDescription,
             noun: "Reference"), null);
     }
 
-    /// <summary>
-    /// Stage-1 XAML collection: scoped projects in deterministic ProjectId order,
-    /// concatenating each project's index-ordered usage points, filtered to
-    /// <see cref="XamlUsageConfidence.Exact"/> matches on the normalized
-    /// signature key, and deduplicated by normalized path/span/kind/target so a
-    /// shared or linked XAML document seen through two projects counts once.
-    /// The budget check runs at project granularity and may only cut the tail
-    /// once more than <paramref name="deliverableFloor"/> items are collected —
-    /// the same contract as the document scan finishing its in-flight document,
-    /// so a resumed page always makes progress.
-    /// </summary>
-    private static async Task<(List<ReferenceLocationItem> Items, bool Incomplete)> CollectXamlReferenceHitsAsync(
-        IWorkspaceSession session,
-        ISymbol symbol,
-        IXamlUsageSource xamlSource,
-        IReadOnlyList<Document> documents,
-        TimeSpan budget,
-        Stopwatch clock,
-        int deliverableFloor,
+    private XamlReferenceProgress? GetXamlReferenceProgress(long epoch, string handle, bool entire, bool create)
+    {
+        lock (_xamlReferenceGate)
+        {
+            if (_xamlReferenceEpoch is not null && epoch < _xamlReferenceEpoch) return null;
+            if (_xamlReferenceEpoch is null || epoch > _xamlReferenceEpoch)
+            {
+                _xamlReferenceProgress.Clear();
+                _xamlReferenceEpoch = epoch;
+            }
+            var key = (handle, entire);
+            if (_xamlReferenceProgress.TryGetValue(key, out var progress)) return progress;
+            if (!create) return null;
+            if (_xamlReferenceProgress.Count >= 128)
+            {
+                _xamlReferenceProgress.Clear();
+            }
+            progress = new XamlReferenceProgress();
+            _xamlReferenceProgress.Add(key, progress);
+            return progress;
+        }
+    }
+
+    private sealed class XamlReferenceProgress
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public List<IReadOnlyList<ReferenceLocationItem>> Projects { get; } = [];
+        public HashSet<(string Path, int Start, int Length, XamlUsageKind Kind, string SymbolKey)> Seen { get; } = [];
+    }
+
+    private readonly record struct XamlTarget(string Handle, string? Assembly, string Signature)
+    {
+        internal bool Matches(XamlUsagePoint usage) =>
+            Assembly is null
+                ? usage.TargetAssembly is null && string.Equals(usage.Handle, Handle, StringComparison.Ordinal)
+                : string.Equals(usage.TargetAssembly, Assembly, StringComparison.Ordinal) &&
+                    string.Equals(usage.SymbolKey, Signature, StringComparison.Ordinal);
+    }
+
+    private static XamlTarget XamlTargetFor(
+        IWorkspaceSession session, string handle, ISymbol symbol,
         CancellationToken cancellationToken)
     {
-        var targetKey = SymbolKey(NormalizePositionSymbol(symbol));
-        var projectIds = documents
-            .Select(static d => d.Project.Id.Id)
-            .Distinct()
-            .OrderBy(static id => id.ToString("D"), StringComparer.Ordinal)
-            .ToArray();
-
-        var items = new List<ReferenceLocationItem>();
-        var seen = new HashSet<(string Path, int Start, int Length, XamlUsageKind Kind, string SymbolKey)>();
-        var incomplete = false;
-        for (var i = 0; i < projectIds.Length; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (i > 0 && clock.Elapsed >= budget && items.Count > deliverableFloor)
-            {
-                incomplete = true;
-                break;
-            }
-
-            var usages = await xamlSource
-                .GetUsagesAsync(session, projectIds[i].ToString("D"), cancellationToken)
-                .ConfigureAwait(false);
-            foreach (var usage in usages)
-            {
-                if (usage.Confidence != XamlUsageConfidence.Exact ||
-                    !string.Equals(usage.SymbolKey, targetKey, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var key = (PositionPaths.Key(usage.FilePath), usage.Start, usage.Length, usage.Kind, usage.SymbolKey);
-                if (!seen.Add(key))
-                {
-                    continue;
-                }
-
-                items.Add(ToXamlReferenceItem(usage));
-            }
-        }
-
-        return (items, incomplete);
+        var normalized = NormalizePositionSymbol(symbol);
+        var assembly = normalized.ContainingAssembly;
+        var external = assembly is not null &&
+            session.Solution.GetProject(assembly, cancellationToken) is null &&
+            !normalized.Locations.Any(l => l.IsInSource && l.SourceTree is not null &&
+                session.Solution.GetDocument(l.SourceTree) is not null);
+        var canonicalHandle = SymbolHandle.TryParse(handle, out var parsed, out _)
+            ? parsed!.Format()
+            : handle;
+        return new XamlTarget(
+            canonicalHandle,
+            external ? assembly!.Identity.ToString() : null,
+            SymbolKey(normalized));
     }
 
     private static ReferenceLocationItem ToXamlReferenceItem(XamlUsagePoint usage) =>
@@ -558,23 +622,40 @@ public sealed partial class RoslynLanguageAdapter
             ReferenceLocationKind.Reference,
             usage.Kind);
 
-    private static async Task<List<Document>> OrderedScopedDocumentsAsync(
+    private static async Task<IReadOnlyList<Document>> OrderedScopedDocumentsAsync(
         Solution solution,
         Project project,
         bool entireSolution,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var scopes = OrderedFinderScopes.GetOrCreateValue(solution);
+        var key = (entireSolution ? null : project.Id, entireSolution);
+        if (scopes.TryGetValue(key, out var ordered))
+        {
+            return ordered;
+        }
+
         var scope = entireSolution
             ? FindRefsScopeKind.EntireSolution
             : FindRefsScopeKind.DependencyClosure;
         var documents = await FindRefsScopes
             .DocumentsForScopeAsync(solution, project, scope, cancellationToken)
             .ConfigureAwait(false);
-        return documents
+        ordered = documents
             .OrderBy(d => d.Project.Name, StringComparer.Ordinal)
             .ThenBy(d => d.Name, StringComparer.Ordinal)
             .ThenBy(d => d.Id.Id)
-            .ToList();
+            .ToArray();
+
+        // Keep the canonical cursor order for the immutable solution. Bound
+        // retained closure lists since many projects can share the same dependents.
+        if (scopes.Count >= MaxCachedFinderScopes)
+        {
+            scopes.Clear();
+        }
+
+        return scopes.GetOrAdd(key, ordered);
     }
 
     private async Task<(PagedResult<T>? Success, SymbolQueryError? Error)> PageFinderHitsAsync<T>(
@@ -588,7 +669,7 @@ public sealed partial class RoslynLanguageAdapter
         int pageLimit,
         int docIndex,
         int locOffset,
-        IReadOnlyList<FinderScopeCoverage.UnsearchedProject> unsearched,
+        string? coverageDescription,
         string noun,
         Func<IReadOnlyList<Document>, CancellationToken, Task<IReadOnlyList<IReadOnlyList<T>>>> findAligned,
         string emptyMessage,
@@ -622,7 +703,7 @@ public sealed partial class RoslynLanguageAdapter
                 tool,
                 slice.Items.Count == 0 ? emptyMessage : completeMessage),
             finished: slice!.Exhausted,
-            unsearched,
+            coverageDescription,
             noun), null);
     }
 
@@ -635,20 +716,19 @@ public sealed partial class RoslynLanguageAdapter
     private static PagedResult<T> ApplyScopeCoverage<T>(
         PagedResult<T> page,
         bool finished,
-        IReadOnlyList<FinderScopeCoverage.UnsearchedProject> unsearched,
+        string? coverageDescription,
         string noun)
     {
-        if (unsearched.Count == 0)
+        if (coverageDescription is null)
         {
             return page;
         }
 
-        var details = FinderScopeCoverage.DescribeUnsearched(unsearched);
         return page with
         {
             Message = finished
-                ? $"{noun} page coverage is incomplete: {details}."
-                : $"{page.Message} Scope coverage is incomplete: {details}."
+                ? $"{noun} page coverage is incomplete: {coverageDescription}."
+                : $"{page.Message} Scope coverage is incomplete: {coverageDescription}."
         };
     }
 
@@ -746,7 +826,8 @@ public sealed partial class RoslynLanguageAdapter
         return (new ImplementationItem(success.Handle, success.Summary, locations), null);
     }
 
-    private static Project ProjectForSymbol(Solution solution, ISymbol symbol, Project fallback)
+    internal static Project ProjectForSymbol(
+        Solution solution, ISymbol symbol, Project fallback, CancellationToken cancellationToken = default)
     {
         var source = symbol.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null);
         if (source?.SourceTree is { } tree)
@@ -758,7 +839,9 @@ public sealed partial class RoslynLanguageAdapter
             }
         }
 
-        return fallback;
+        return symbol.ContainingAssembly is { } assembly
+            ? solution.GetProject(assembly, cancellationToken) ?? fallback
+            : fallback;
     }
 
     private async Task<IReadOnlyList<CallerLocationItem>> FlattenCallerHitsForDocumentAsync(
@@ -775,7 +858,7 @@ public sealed partial class RoslynLanguageAdapter
                 continue;
             }
 
-            var owner = ProjectForSymbol(session.Solution, caller.CallingSymbol, document.Project);
+            var owner = ProjectForSymbol(session.Solution, caller.CallingSymbol, document.Project, cancellationToken);
             var success = ToSuccess(owner, caller.CallingSymbol);
 
             foreach (var location in caller.Locations)
@@ -869,7 +952,12 @@ public sealed partial class RoslynLanguageAdapter
             }
         }
 
-        return items;
+        return items.DistinctBy(item => (
+            item.ProjectId,
+            item.FilePath is null ? string.Empty : PositionPaths.Key(item.FilePath),
+            item.Start,
+            item.Length,
+            item.Kind)).ToList();
     }
 
     private static bool IsLocationInDocument(Solution solution, Location location, Document document)

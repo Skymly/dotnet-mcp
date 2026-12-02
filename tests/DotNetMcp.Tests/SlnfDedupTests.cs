@@ -5,21 +5,36 @@ namespace DotNetMcp.Tests;
 /// <summary>
 /// Issue #547: an .slnf entry whose project is already in the workspace — a duplicate
 /// filter line, or a project an earlier entry pulled in transitively — used to hit
-/// MSBuildWorkspace's "already part of the workspace" and abort the whole open. Each
-/// entry is now opened via <see cref="MsBuildSolutionLoader.OpenProjectIfMissingAsync"/>
-/// and a skip is named in the load warnings, never silent.
+/// MSBuildWorkspace's "already part of the workspace" and abort the whole open. The
+/// loader skips these entries and names them in the load warnings.
 /// </summary>
 public class SlnfDedupTests
 {
-    private static string FixtureDir => Path.Combine(
-        MsBuildWorkspaceIntegrationTests.FixturesRoot, "SampleFilter");
+    private static string FixtureDir => MsBuildWorkspaceIntegrationTests.IsolatedFixtureRoot("SampleFilter");
 
     private static string DuplicateSlnf => Path.Combine(FixtureDir, "SampleDuplicate.slnf");
     private static string TransitiveSlnf => Path.Combine(FixtureDir, "SampleTransitive.slnf");
     private static string MissingSlnf => Path.Combine(FixtureDir, "SampleMissing.slnf");
-    private static string MultiTfmSlnf => Path.Combine(FixtureDir, "SampleMultiTfm.slnf");
+    private static string MultiTfmSlnf => Path.Combine(
+        MsBuildWorkspaceIntegrationTests.FixturesRoot, "SampleFilter", "SampleMultiTfm.slnf");
 
     private const string DedupWarning = "Solution filter entry already loaded transitively";
+
+    [Fact]
+    public async Task slnf_multi_tfm_public_workspace_lists_two_views_of_one_project()
+    {
+        var root = MsBuildWorkspaceIntegrationTests.FixturesRoot;
+        await using var fx = new InProcessMcpFixture(TrustedRoots.Create([root]));
+        await WorkspaceReady.OpenUntilReadyAsync(fx, MultiTfmSlnf, WorkspaceReady.MsBuildTimeout);
+        var result = await fx.Client.CallToolAsync("workspace_list_projects", new Dictionary<string, object?>());
+        Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+        var projects = InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(result).Projects;
+        Assert.Equal(2, projects.Count);
+        Assert.Equal(2, projects.Select(project => project.ProjectId).Distinct(StringComparer.Ordinal).Count());
+        Assert.Single(projects.Select(project => project.FilePath!).Distinct(PathPolicy.Comparer));
+        Assert.Equal(new[] { "net8.0", "net9.0" },
+            projects.Select(project => project.TargetFramework).OrderBy(tfm => tfm, StringComparer.Ordinal));
+    }
 
     [Fact]
     public async Task slnf_duplicate_project_entry_is_skipped_with_named_warning()

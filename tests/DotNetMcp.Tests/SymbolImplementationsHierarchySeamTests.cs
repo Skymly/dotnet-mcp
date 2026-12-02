@@ -5,6 +5,97 @@ namespace DotNetMcp.Tests;
 
 public class SymbolImplementationsHierarchySeamTests
 {
+    [Theory]
+    [InlineData("SampleLib.Shape.Draw", "Draw", "Circle,Square")]
+    [InlineData("SampleLib.Shape.Size", "Size", "Circle,Square")]
+    [InlineData("SampleLib.Shape.Label", "Label", "Circle")]
+    public async Task class_member_implementations_are_exact_overrides(string name, string member, string owners)
+    {
+        var root = CreateTempDir("overrides");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]), FakeSolutionLoader.ImmediateWithHierarchy());
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var handle = await ResolveHandleAsync(fx, name);
+            var result = await fx.Client.CallToolAsync("symbol_find_implementations",
+                new Dictionary<string, object?> { ["handle"] = handle });
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            var items = InProcessMcpFixture.Deserialize<SymbolFindImplementationsResultDto>(result).Items;
+            var expected = owners.Split(',').Select(owner => "SampleLib." + owner).Order().ToArray();
+            Assert.Equal(expected, items.Select(item => item.Summary.ContainingSymbol).Order().ToArray());
+            foreach (var item in items)
+            {
+                Assert.Equal(await ResolveHandleAsync(fx, item.Summary.ContainingSymbol + "." + member), item.Handle);
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task generic_hierarchy_displays_constructed_types_with_rebindable_definition_handles()
+    {
+        var root = CreateTempDir("generic-hierarchy");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]), FakeSolutionLoader.ImmediateWithHierarchy());
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var handle = await ResolveHandleAsync(fx, "SampleLib.StringDerived");
+            var hierarchy = await fx.Client.CallToolAsync("symbol_type_hierarchy",
+                new Dictionary<string, object?> { ["handle"] = handle });
+            Assert.True(hierarchy.IsError is not true, InProcessMcpFixture.TextOf(hierarchy));
+            var items = InProcessMcpFixture.Deserialize<SymbolTypeHierarchyResultDto>(hierarchy).Items;
+            foreach (var (display, signature) in new[] { ("Base<int>", "SampleLib.Base<T>"), ("IStore<string>", "SampleLib.IStore<T>") })
+            {
+                var item = Assert.Single(items, value => value.Summary.DisplayName == display);
+                Assert.True(SymbolHandle.TryParse(item.Handle, out var parsed, out _));
+                Assert.Equal(signature, parsed!.SignatureQualifiedName);
+                var summary = await fx.Client.CallToolAsync("symbol_summary",
+                    new Dictionary<string, object?> { ["handle"] = item.Handle });
+                Assert.True(summary.IsError is not true, InProcessMcpFixture.TextOf(summary));
+                Assert.Equal(item.Handle, InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(summary).Handle);
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task interface_method_still_finds_implementing_members()
+    {
+        var root = CreateTempDir("interface-method");
+        var solution = Path.Combine(root, "App.slnx");
+        await File.WriteAllTextAsync(solution, "<Solution></Solution>");
+        try
+        {
+            await using var fx = new InProcessMcpFixture(
+                TrustedRoots.Create([root]), FakeSolutionLoader.ImmediateWithHierarchy());
+            await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
+            var handle = await ResolveHandleAsync(fx, "SampleLib.IDrawable.Draw");
+            var result = await fx.Client.CallToolAsync("symbol_find_implementations",
+                new Dictionary<string, object?> { ["handle"] = handle });
+            Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
+            var items = InProcessMcpFixture.Deserialize<SymbolFindImplementationsResultDto>(result).Items;
+            var implementation = Assert.Single(items);
+            Assert.Equal("SampleLib.Shape", implementation.Summary.ContainingSymbol);
+            Assert.Equal(await ResolveHandleAsync(fx, "SampleLib.Shape.Draw"), implementation.Handle);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Fact]
     public async Task symbol_find_implementations_returns_interface_implementers_with_locations()
     {

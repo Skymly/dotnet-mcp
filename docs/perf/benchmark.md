@@ -33,6 +33,8 @@ directly. Isolated microbenchmarks (handle parse, path policy) may be added late
 
 `all` = fixtures + synthetic (not scale).
 
+Copied SDK fixtures are restored as setup outside the measured open; scale and user workspaces are never restored.
+
 ## Metrics (every scenario)
 
 - Wall clock: min / mean / p50 / p95 / max (warmup discarded)
@@ -60,6 +62,7 @@ Recorded ids are `{workspace}.` plus the suffix below. There is no `.cold` scena
 ### Symbol (C# / VB / F#)
 
 - `symbol.resolve.warm` (warmup calls are discarded; there is no separate cold id)
+- `SampleFilter.symbol.source` and `SampleFilter.symbol.resolve_at` (the position comes from `symbol_goto_definition` on the same fixture symbol)
 - `symbol.summary` · `symbol.goto_definition` · `symbol.members` · `symbol.attribution`
 - `symbol.find_references.scoped` · `symbol.find_references.entire`
 - `symbol.find_callers` · `symbol.find_implementations` · `symbol.type_hierarchy`
@@ -68,6 +71,8 @@ Recorded ids are `{workspace}.` plus the suffix below. There is no `.cold` scena
 
 - `project.diagnostics.single` · `project.diagnostics.batch`
 - `project.list_generators` · `project.list_generated_sources` · `project.list_generator_diagnostics`
+
+The detail scenarios use an assembly/type pair returned by `project_list_generators` for the same project. An installed generator can legitimately produce zero sources or diagnostics for this fixture. A missing identity or an MCP `isError` response is a failed scenario, not a fast empty result. The list scenario counts entries in `generators`.
 - `project.list_dynamic_invocations`
 
 ### XAML
@@ -137,4 +142,3 @@ JSON lands in `--out` as `{stamp}-{suite}.json` and `latest-{suite}.json`. `--co
 - Workspace Edit **apply** is out of the default suite (preview only).
 
 Related: query/load optimization plan in [optimization.md](optimization.md).
-

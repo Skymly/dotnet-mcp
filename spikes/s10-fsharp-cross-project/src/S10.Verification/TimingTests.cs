@@ -113,51 +113,91 @@ public sealed class TimingTests(ITestOutputHelper output)
     public async Task three_project_chain_timing()
     {
         var (lib, mid, top) = Three.Value;
-        var host = PublishAll(lib, mid, top);
+        Assert.Equal(new[] { mid.ReferencedDllPath }, top.CompilerReferencePaths);
+        Assert.Equal(new[] { lib.ReferencedDllPath }, mid.CompilerReferencePaths);
+        Assert.False(File.Exists(lib.ReferencedDllPath));
+        Assert.False(File.Exists(mid.ReferencedDllPath));
+        Assert.False(File.Exists(lib.OutputDllPath));
+        Assert.False(File.Exists(mid.OutputDllPath));
+        Assert.False(File.Exists(top.OutputDllPath));
+        foreach (var (project, expected) in new[] { (top, mid), (mid, lib) })
+        {
+            var refs = System.Xml.Linq.XDocument.Load(project.ProjectFilePath)
+                .Descendants("ProjectReference").Select(e => (string)e.Attribute("Include")!).ToArray();
+            var relative = Assert.Single(refs).Replace('\\', Path.DirectorySeparatorChar);
+            Assert.Equal(expected.ProjectFilePath, Path.GetFullPath(Path.Combine(Path.GetDirectoryName(project.ProjectFilePath)!, relative)));
+        }
 
-        var libOptions = host.OptionsFor(lib);
-        var (libCheck, libMs) = await Timed(host, lib, libOptions);
-        Assert.Empty(libCheck.Diagnostics.Where(d => d.Severity.ToString() == "Error"));
+        (FSharpProjectOptions Lib, FSharpProjectOptions Mid, FSharpProjectOptions Top) Options(
+            FcsHost host, FixtureProject source)
+        {
+            var libOptions = host.OptionsFor(lib);
+            var midOptions = FcsHost.WithReferencedProjects(host.OptionsFor(mid),
+                [FSharpReferencedProject.NewFSharpReference(lib.ReferencedDllPath, libOptions)]);
+            var topOptions = FcsHost.WithReferencedProjects(host.OptionsFor(source),
+                [FSharpReferencedProject.NewFSharpReference(mid.ReferencedDllPath, midOptions)]);
+            var midRef = Assert.IsType<FSharpReferencedProject.FSharpReference>(Assert.Single(midOptions.ReferencedProjects));
+            var topRef = Assert.IsType<FSharpReferencedProject.FSharpReference>(Assert.Single(topOptions.ReferencedProjects));
+            Assert.Equal(lib.ReferencedDllPath, midRef.projectOutputFile);
+            Assert.Same(libOptions, midRef.options);
+            Assert.Equal(mid.ReferencedDllPath, topRef.projectOutputFile);
+            Assert.Same(midOptions, topRef.options);
+            Assert.Contains("-r:" + lib.ReferencedDllPath, midOptions.OtherOptions);
+            Assert.Contains("-r:" + mid.ReferencedDllPath, topOptions.OtherOptions);
+            Assert.DoesNotContain("-r:" + lib.ReferencedDllPath, topOptions.OtherOptions);
+            return (libOptions, midOptions, topOptions);
+        }
 
-        var midOptions = FcsHost.WithReferencedProjects(
-            host.OptionsFor(mid),
-            [FSharpReferencedProject.NewFSharpReference(lib.ReferencedDllPath, libOptions)]);
-        var (midCheck, midMs) = await Timed(host, mid, midOptions);
-        Assert.Empty(midCheck.Diagnostics.Where(d => d.Severity.ToString() == "Error"));
+        var directHost = PublishAll(lib, mid, top);
+        var directOptions = Options(directHost, top);
+        var direct = await directHost.CheckAsync(top, directOptions.Top);
+        var viaLibLine = top.Files[0].Text[..top.Files[0].Text.IndexOf("let viaLib", StringComparison.Ordinal)]
+            .Count(c => c == '\n') + 1;
+        var viaLibDiagnostics = direct.Diagnostics.Where(d => d.Range.StartLine == viaLibLine).ToArray();
+        Record($"three strict/direct diagnostics all={direct.Diagnostics.Length}, viaLib={viaLibDiagnostics.Length}: " +
+            string.Join(" | ", viaLibDiagnostics.Select(d => $"{d.ErrorNumber}: {d.Message} @ {d.Range}")));
+        Record("three strict/direct all diagnostics: " +
+            string.Join(" | ", direct.Diagnostics.Select(d => $"{d.ErrorNumber}: {d.Message} @ {d.Range}")));
 
-        var topOptions = FcsHost.WithReferencedProjects(
-            host.OptionsFor(top),
-            [
-                FSharpReferencedProject.NewFSharpReference(mid.ReferencedDllPath, midOptions),
-                FSharpReferencedProject.NewFSharpReference(lib.ReferencedDllPath, libOptions),
-            ]);
-        var (topCheck, topMs) = await Timed(host, top, topOptions);
-        Assert.Empty(topCheck.Diagnostics.Where(d => d.Severity.ToString() == "Error"));
+        var strictSource = "module FsTop.Run\n\nlet viaMid (n: int) = FsMid.Extra.tripleThenBump n\n";
+        var chainTop = top with { Files = [(top.Files[0].Path, strictSource)] };
+        foreach (var warm in new[] { false, true })
+        {
+            var host = PublishAll(lib, mid, chainTop);
+            var options = Options(host, chainTop);
+            long libMs = 0, midMs = 0;
+            if (warm)
+            {
+                var (libCheck, elapsed) = await Timed(host, lib, options.Lib);
+                libMs = elapsed;
+                Assert.DoesNotContain(libCheck.Diagnostics, d => d.Severity.ToString() == "Error");
+                var (midCheck, duration) = await Timed(host, mid, options.Mid);
+                midMs = duration;
+                Assert.DoesNotContain(midCheck.Diagnostics, d => d.Severity.ToString() == "Error");
+            }
+            var (topCheck, topMs) = await Timed(host, chainTop, options.Top);
+            Assert.DoesNotContain(topCheck.Diagnostics, d => d.Severity.ToString() == "Error");
+            Assert.Contains(topCheck.GetAllUsesOfAllSymbols(null), u => u.Symbol.FullName == "FsMid.Extra.tripleThenBump");
+            var checkedMid = await host.CheckAsync(mid, options.Mid);
+            Assert.DoesNotContain(checkedMid.Diagnostics, d => d.Severity.ToString() == "Error");
+            Assert.Contains(checkedMid.GetAllUsesOfAllSymbols(null), u => u.Symbol.FullName == "FsLib.Core.doubleThenBump");
+            Assert.False(File.Exists(lib.ReferencedDllPath));
+            Assert.False(File.Exists(mid.ReferencedDllPath));
+            Assert.False(File.Exists(lib.OutputDllPath));
+            Assert.False(File.Exists(mid.OutputDllPath));
+            Assert.False(File.Exists(top.OutputDllPath));
+            Record($"three strict/{(warm ? "warm" : "cold")}: lib={libMs} ms, mid={midMs} ms, top={topMs} ms");
+        }
 
-        // Transitive reachability: FsTop sees both FsMid.Extra.* and FsLib.Core.* uses.
-        var names = topCheck.GetAllUsesOfAllSymbols(null).Select(u => u.Symbol.FullName).ToList();
-        Assert.Contains("FsMid.Extra.tripleThenBump", names);
-        Assert.Contains("FsLib.Core.doubleThenBump", names);
-
-        Record($"three/A warm: lib={libMs} ms, mid={midMs} ms, top={topMs} ms (sum={libMs + midMs + topMs} ms)");
-
-        // Cold variant: single checker, only the top project checked explicitly.
-        var cold = PublishAll(lib, mid, top);
-        var coldLibOptions = cold.OptionsFor(lib);
-        var coldMidOptions = FcsHost.WithReferencedProjects(
-            cold.OptionsFor(mid),
-            [FSharpReferencedProject.NewFSharpReference(lib.ReferencedDllPath, coldLibOptions)]);
-        var coldTopOptions = FcsHost.WithReferencedProjects(
-            cold.OptionsFor(top),
-            [
-                FSharpReferencedProject.NewFSharpReference(mid.ReferencedDllPath, coldMidOptions),
-                FSharpReferencedProject.NewFSharpReference(lib.ReferencedDllPath, coldLibOptions),
-            ]);
-        var clock = Stopwatch.StartNew();
-        var coldTopCheck = await cold.CheckAsync(top, coldTopOptions);
-        clock.Stop();
-        Assert.Empty(coldTopCheck.Diagnostics.Where(d => d.Severity.ToString() == "Error"));
-        Record($"three/A cold: top check only (whole graph inside) = {clock.ElapsedMilliseconds} ms");
+        var brokenMid = mid with { CompilerReferencePaths = [] };
+        var brokenHost = PublishAll(lib, brokenMid, chainTop);
+        var brokenOptions = brokenHost.OptionsFor(brokenMid);
+        Assert.Empty(brokenOptions.ReferencedProjects);
+        Assert.DoesNotContain("-r:" + lib.ReferencedDllPath, brokenOptions.OtherOptions);
+        var broken = await brokenHost.CheckAsync(brokenMid, brokenOptions);
+        var errors = broken.Diagnostics.Where(d => d.Severity.ToString() == "Error").ToArray();
+        Assert.Contains(errors, d => d.ErrorNumber == 39);
+        Record("three strict/missing-mid-lib diagnostics: " + string.Join(" | ", errors.Select(d => $"{d.ErrorNumber}: {d.Message}")));
     }
 
     [Fact]

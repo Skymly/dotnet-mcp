@@ -15,7 +15,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var outcome = edits.Preview(Draft(path));
+            var outcome = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.False(outcome.Failed, outcome.Error?.Message);
             Assert.NotNull(outcome.Value);
             Assert.False(string.IsNullOrWhiteSpace(outcome.Value!.PreviewId));
@@ -39,7 +39,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var outcome = edits.Preview(Draft(path));
+            var outcome = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.True(outcome.Failed);
             Assert.Equal(PolicyErrorCodes.PreviewPathOutsideTrustedRoots, outcome.Error!.Error);
             var apply = edits.Apply("should-not-exist", WorkspaceEditKind.RenamePreview);
@@ -64,7 +64,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var held = edits.Preview(Draft(path));
+            var held = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.False(held.Failed, held.Error?.Message);
             var applied = edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview);
             Assert.False(applied.Failed, applied.Error?.Message);
@@ -88,7 +88,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var held = edits.Preview(Draft(path));
+            var held = edits.Preview(Draft(path), writer.CurrentEpoch);
             var applied = edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.FixPreview);
             Assert.True(applied.Failed);
             Assert.Equal(PolicyErrorCodes.PreviewKindMismatch, applied.Error!.Error);
@@ -117,7 +117,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var held = edits.Preview(Draft(path));
+            var held = edits.Preview(Draft(path), writer.CurrentEpoch);
             var first = edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview);
             Assert.True(first.Failed);
             Assert.Equal(PolicyErrorCodes.RenameApplyFailed, first.Error!.Error);
@@ -164,7 +164,7 @@ public class WorkspaceEditTests
 
         try
         {
-            var held = edits.Preview(Draft(path));
+            var held = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.False(held.Failed, held.Error?.Message);
             clock.Now = clock.Now.AddMinutes(6);
             var applied = edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview);
@@ -190,10 +190,10 @@ public class WorkspaceEditTests
 
         try
         {
-            var first = edits.Preview(Draft(path));
+            var first = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.False(first.Failed, first.Error?.Message);
             clock.Now = clock.Now.AddMinutes(6);
-            var second = edits.Preview(Draft(path));
+            var second = edits.Preview(Draft(path), writer.CurrentEpoch);
             Assert.False(second.Failed, second.Error?.Message);
             var stale = edits.Apply(first.Value!.PreviewId, WorkspaceEditKind.RenamePreview);
             Assert.Equal(PolicyErrorCodes.PreviewNotFound, stale.Error!.Error);
@@ -208,28 +208,42 @@ public class WorkspaceEditTests
     }
 
     [Fact]
-    public void apply_does_not_hold_store_lock_during_write()
+    public async Task apply_does_not_hold_store_lock_during_write()
     {
         var root = CreateTempDir("root");
         var path = Path.Combine(root, "Widget.cs");
         File.WriteAllText(path, "old");
         var writer = ReadyWriter(path, "old");
         var edits = new WorkspaceEdit(writer, TrustedRoots.Create([root]), TimeProvider.System, TimeSpan.FromMinutes(5));
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
         writer.DuringWrite = () =>
         {
-            var nested = edits.Preview(Draft(path));
-            Assert.False(nested.Failed, nested.Error?.Message);
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
         };
 
         try
         {
-            var held = edits.Preview(Draft(path));
-            var applied = edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview);
+            var held = edits.Preview(Draft(path), writer.CurrentEpoch);
+            var applying = Task.Run(() => edits.Apply(held.Value!.PreviewId, WorkspaceEditKind.RenamePreview));
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+                var nested = await Task.Run(() => edits.Preview(Draft(path), writer.CurrentEpoch)).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(nested.Failed, nested.Error?.Message);
+            }
+            finally
+            {
+                release.Set();
+            }
+            var applied = await applying.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.False(applied.Failed, applied.Error?.Message);
             Assert.Equal(1, writer.WriteCalls);
         }
         finally
         {
+            release.Set();
             TryDelete(root);
         }
     }
@@ -291,9 +305,20 @@ public class WorkspaceEditTests
 
         public PolicyErrorDto? WriteError { get; set; }
 
-        public WorkspaceEditOutcome<long> WriteDeclaredPaths(IReadOnlyList<WorkspaceEditDocument> documents)
+        public WorkspaceEditOutcome<long> WriteDeclaredPaths(
+            IReadOnlyList<WorkspaceEditDocument> documents, long expectedEpoch, CancellationToken cancellationToken = default)
         {
             DuringWrite?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (expectedEpoch != CurrentEpoch)
+            {
+                return new WorkspaceEditOutcome<long>(0, new PolicyErrorDto
+                {
+                    Error = PolicyErrorCodes.PreviewEpochMismatch,
+                    Message = "The preview is bound to a previous workspace Epoch.",
+                    SuggestedAction = "Preview again."
+                });
+            }
             WriteCalls++;
             if (WriteError is not null)
             {

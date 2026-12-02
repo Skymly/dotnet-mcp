@@ -34,6 +34,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     internal int DisposeWriteAcquireOrderForTests { get; private set; }
 
     private readonly object _gate = new();
+    private readonly object _openGate = new();
     private readonly object _debounceGate = new();
 
     private CancellationTokenSource? _loadCts;
@@ -59,7 +60,9 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     private readonly GeneratorRunCache _generatorRunCache = new();
     private readonly FindHitCache _findHitCache = new();
     private readonly XamlUsageIndexCache _xamlUsageCache = new();
+    private static readonly TimeSpan BackgroundWarmIdleInterval = TimeSpan.FromMilliseconds(250);
     private CancellationTokenSource? _warmCts;
+    private long _lastWorkspaceQuery;
     private long _generation;
     private CompilationLru _compilationLru;
     private readonly TrustedRoots _trustedRoots;
@@ -134,6 +137,14 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     public WorkspaceStatusDto BeginOpen(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        lock (_openGate)
+        {
+            return BeginOpenCore(path);
+        }
+    }
+
+    private WorkspaceStatusDto BeginOpenCore(string path)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         StopWatcher();
@@ -179,6 +190,23 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         return GetStatus();
     }
 
+    private void BeginOpenIfCurrent(string path, long generation, LoadedSolution? expectedLoaded)
+    {
+        lock (_openGate)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _generation != generation || !PathPolicy.Comparer.Equals(_openedPath, path)
+                    || (expectedLoaded is not null && (_phase != "ready" || !ReferenceEquals(_loaded, expectedLoaded))))
+                {
+                    return;
+                }
+            }
+
+            BeginOpenCore(path);
+        }
+    }
+
     public WorkspaceStatusDto GetStatus()
     {
         lock (_gate)
@@ -189,6 +217,13 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
     public bool TryGetReadySession(out IWorkspaceSession? session)
     {
+        var ready = TryGetReadyWorkspaceSession(out var snapshot);
+        session = snapshot;
+        return ready;
+    }
+
+    internal bool TryGetReadyWorkspaceSession(out WorkspaceSession? session)
+    {
         lock (_gate)
         {
             if (_phase != "ready" || _loaded is null)
@@ -197,6 +232,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 return false;
             }
 
+            Volatile.Write(ref _lastWorkspaceQuery, Stopwatch.GetTimestamp());
             session = new WorkspaceSession(
                 _loaded,
                 _epoch,
@@ -215,8 +251,8 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     {
         _epoch++;
         _generatorRunCache.Clear();
-        _findHitCache.Clear();
-        _xamlUsageCache.Clear();
+        _findHitCache.AdvanceTo(_epoch);
+        _xamlUsageCache.AdvanceTo(_epoch);
         _generators?.DiscardListCacheExceptEpoch(_epoch);
         CancelWarmUnlocked();
         // Replace the instance so in-flight sessions keep the previous epoch's compilations.
@@ -225,35 +261,51 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         // Load still captures before phase becomes ready. Disk I/O stays outside _gate.
     }
 
-    private void CommitEpochWithFSharpSnapshot()
+    private (bool Valid, bool Committed, long Epoch, IReadOnlyList<string> FSharpChanges) CommitSnapshot(
+        LoadedSolution loaded,
+        long baseEpoch,
+        Solution candidate,
+        FSharpWorkspaceSnapshot? previous,
+        bool captureFSharp,
+        bool force = false,
+        CancellationToken ct = default,
+        bool requireWorkspaceBase = false,
+        Func<bool>? beforePublication = null)
     {
-        LoadedSolution? loaded;
-        long nextEpoch;
-        lock (_gate)
+        ct.ThrowIfCancellationRequested();
+        var snap = captureFSharp
+            ? WorkspaceSession.CaptureFSharpSnapshot(candidate, baseEpoch + 1, _trustedRoots, ct)
+            : new FSharpWorkspaceSnapshot(baseEpoch + 1, previous?.Projects ?? [], previous?.ProjectOutputs);
+        var fsharpChanges = ChangedFSharpPaths(previous, snap, ct);
+        if (!force && ReferenceEquals(candidate, loaded.Solution) && fsharpChanges.Count == 0)
         {
-            loaded = _loaded;
-            nextEpoch = _epoch + 1;
+            lock (_gate)
+            {
+                ct.ThrowIfCancellationRequested();
+                return (_phase == "ready" && ReferenceEquals(_loaded, loaded) && _epoch == baseEpoch,
+                    false, _epoch, fsharpChanges);
+            }
         }
 
-        var snap = loaded is null
-            ? null
-            : WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, nextEpoch, _trustedRoots);
-
-        // Issue #549: a write-side epoch advance is also where rebuilt analyzer/generator
-        // DLLs get picked up — re-stat analyzer paths and swap references whose bytes
-        // changed (e.g. a user-side dotnet build refreshed an in-workspace generator).
-        // Unchanged paths keep their reference instance; nothing churns per epoch.
-        var analyzerPlan = loaded?.PlanAnalyzerReferenceRefresh(AnalyzerReadAllowance());
-
+        var analyzerPlan = loaded.PlanAnalyzerReferenceRefresh(AnalyzerReadAllowance());
         _options.BeforeFSharpSnapshotCommitForTests?.Invoke();
-
+        if (beforePublication is not null && !beforePublication())
+        {
+            lock (_gate)
+            {
+                return (false, false, _epoch, fsharpChanges);
+            }
+        }
         lock (_gate)
         {
-            if (loaded is null || !ReferenceEquals(_loaded, loaded) || _epoch + 1 != nextEpoch)
+            if (_phase != "ready" || !ReferenceEquals(_loaded, loaded) || _epoch != baseEpoch
+                || (requireWorkspaceBase && !loaded.IsWorkspaceBaseCurrent))
             {
-                return;
+                return (false, false, _epoch, fsharpChanges);
             }
 
+            ct.ThrowIfCancellationRequested();
+            loaded.PublishTextChanges(candidate);
             if (analyzerPlan is not null)
             {
                 loaded.ApplyAnalyzerReferenceRefresh(analyzerPlan);
@@ -262,7 +314,53 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
             AdvanceEpochUnlocked();
             _fsharpSnapshot = snap;
             _publishedSolution = loaded.Solution;
+            return (true, true, _epoch, fsharpChanges);
         }
+    }
+
+    private static IReadOnlyList<string> ChangedFSharpPaths(
+        FSharpWorkspaceSnapshot? previous, FSharpWorkspaceSnapshot current, CancellationToken ct)
+    {
+        static Dictionary<string, Dictionary<string, string>> Index(FSharpWorkspaceSnapshot? snapshot, CancellationToken token)
+        {
+            var projects = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+            foreach (var project in snapshot?.Projects ?? [])
+            {
+                token.ThrowIfCancellationRequested();
+                var documents = new Dictionary<string, string>(PathPolicy.Comparer);
+                foreach (var document in project.Documents)
+                {
+                    token.ThrowIfCancellationRequested();
+                    documents[document.Path] = document.Text;
+                }
+                projects[project.ProjectId] = documents;
+            }
+            return projects;
+        }
+
+        var oldProjects = Index(previous, ct);
+        var newProjects = Index(current, ct);
+        var changed = new HashSet<string>(PathPolicy.Comparer);
+        foreach (var projectId in oldProjects.Keys.Concat(newProjects.Keys).Distinct(StringComparer.Ordinal))
+        {
+            ct.ThrowIfCancellationRequested();
+            oldProjects.TryGetValue(projectId, out var oldDocuments);
+            newProjects.TryGetValue(projectId, out var newDocuments);
+            foreach (var path in (oldDocuments?.Keys.AsEnumerable() ?? Enumerable.Empty<string>())
+                         .Concat(newDocuments?.Keys.AsEnumerable() ?? Enumerable.Empty<string>()).Distinct(PathPolicy.Comparer))
+            {
+                ct.ThrowIfCancellationRequested();
+                string? oldText = null;
+                string? newText = null;
+                var hadOld = oldDocuments is not null && oldDocuments.TryGetValue(path, out oldText);
+                var hasNew = newDocuments is not null && newDocuments.TryGetValue(path, out newText);
+                if (!hadOld || !hasNew || !string.Equals(oldText, newText, StringComparison.Ordinal))
+                {
+                    changed.Add(path);
+                }
+            }
+        }
+        return changed.ToArray();
     }
 
     /// <summary>
@@ -275,7 +373,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         return path => _trustedRoots.Contains(path) || toolchainRoots.Contains(path);
     }
 
-    private void CaptureFSharpOutsideGate()
+    private void CaptureFSharpOutsideGate(bool initialLoad = false)
     {
         LoadedSolution? loaded;
         long epoch;
@@ -287,30 +385,36 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
         var snap = loaded is null
             ? null
-            : WorkspaceSession.CaptureFSharpSnapshot(loaded.Solution, epoch, _trustedRoots);
+            : WorkspaceSession.CaptureFSharpSnapshot(
+                loaded.Solution, epoch, _trustedRoots, initialLoad ? loaded.InitialFSharpDefines : null);
 
         _options.BeforeFSharpSnapshotCommitForTests?.Invoke();
 
         lock (_gate)
         {
-            if (_epoch == epoch)
+            if (_epoch == epoch && ReferenceEquals(_loaded, loaded))
             {
                 _fsharpSnapshot = snap;
             }
         }
     }
 
-    public WorkspaceEditOutcome<long> WriteDeclaredPaths(IReadOnlyList<WorkspaceEditDocument> documents)
+    public WorkspaceEditOutcome<long> WriteDeclaredPaths(
+        IReadOnlyList<WorkspaceEditDocument> documents,
+        long expectedEpoch,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(documents);
-        if (!TryEnterWriteLock())
+        cancellationToken.ThrowIfCancellationRequested();
+        _options.BeforeWriteLockForTests?.Invoke();
+        if (!TryEnterWriteLock(cancellationToken))
         {
             return WriteNotReady();
         }
 
         try
         {
-            return WriteDeclaredPathsUnlocked(documents);
+            return WriteDeclaredPathsUnlocked(documents, expectedEpoch, cancellationToken);
         }
         finally
         {
@@ -318,10 +422,14 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         }
     }
 
-    private WorkspaceEditOutcome<long> WriteDeclaredPathsUnlocked(IReadOnlyList<WorkspaceEditDocument> documents)
+    private sealed record PreparedWrite(
+        WorkspaceEditDocument Document, string FinalPath, byte[] Expected, byte[] Replacement);
+
+    private WorkspaceEditOutcome<long> WriteDeclaredPathsUnlocked(
+        IReadOnlyList<WorkspaceEditDocument> documents, long expectedEpoch, CancellationToken cancellationToken)
     {
         LoadedSolution loaded;
-        long epochAtStart;
+        Solution candidate;
         FSharpWorkspaceSnapshot? fsharp;
         lock (_gate)
         {
@@ -333,14 +441,23 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                     "Call workspace_status until ready, then preview and apply again.");
             }
 
+            if (_epoch != expectedEpoch)
+            {
+                return FailWrite(
+                    PolicyErrorCodes.PreviewEpochMismatch,
+                    "The preview is bound to a previous workspace Epoch.",
+                    "Call the matching preview tool again on the current snapshot.");
+            }
+
             loaded = _loaded;
-            epochAtStart = _epoch;
+            candidate = loaded.Solution;
             fsharp = _fsharpSnapshot;
         }
 
-        var prepared = new List<(WorkspaceEditDocument Document, string FinalPath, Encoding Encoding)>(documents.Count);
+        var prepared = new List<PreparedWrite>(documents.Count);
         foreach (var document in documents)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_trustedRoots.Contains(document.Path))
             {
                 return FailWrite(
@@ -350,7 +467,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                     document.Path);
             }
 
-            if (!TryReadSnapshotText(loaded, fsharp, document.Path, out var snapshotText)
+            if (!TryReadSnapshotText(loaded, fsharp, document.Path, cancellationToken, out var snapshotText)
                 || !File.Exists(document.Path))
             {
                 return FailWrite(
@@ -359,11 +476,35 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                     "Call the matching preview tool again on the current snapshot.");
             }
 
+            string finalPath;
+            try
+            {
+                finalPath = PathPolicy.Normalize(document.Path);
+            }
+            catch (Exception ex) when (ex is PathPolicyException or ArgumentException)
+            {
+                return FailWrite(
+                    PolicyErrorCodes.PathOutsideTrustedRoots,
+                    "A preview document path could not be canonicalized; nothing was written.",
+                    "Call the matching preview tool again on the current snapshot under a trusted root.",
+                    document.Path);
+            }
+
+            if (!_trustedRoots.ContainsNormalized(finalPath))
+            {
+                return FailWrite(
+                    PolicyErrorCodes.PathOutsideTrustedRoots,
+                    "A preview document resolves outside trusted roots; nothing was written.",
+                    "Re-open the workspace under a trusted root that contains every preview path.",
+                    finalPath);
+            }
+
+            byte[] raw;
             string diskText;
             Encoding encoding;
             try
             {
-                var raw = File.ReadAllBytes(document.Path);
+                raw = File.ReadAllBytes(finalPath);
                 if (!FileTextCodec.TryReadLossless(raw, out diskText, out encoding))
                 {
                     return FailWrite(
@@ -389,108 +530,228 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                     "Call the matching preview tool again on the current snapshot.");
             }
 
-            _options.BeforeApplyFinalPathGate?.Invoke();
-
-            string finalPath;
+            byte[] replacement;
             try
             {
-                finalPath = PathPolicy.Normalize(document.Path);
+                replacement = FileTextCodec.Encode(document.NewText, encoding);
             }
-            catch (Exception ex) when (ex is PathPolicyException or ArgumentException)
+            catch (EncoderFallbackException)
             {
                 return FailWrite(
-                    PolicyErrorCodes.PathOutsideTrustedRoots,
-                    "A preview document path could not be canonicalized; nothing was written.",
-                    "Call the matching preview tool again on the current snapshot under a trusted root.",
-                    document.Path);
+                    PolicyErrorCodes.SourceEncodingRefused,
+                    "A preview document cannot be encoded without loss; nothing was written.",
+                    "Save the file as UTF-8, or as UTF-8 or UTF-16 with a BOM, then preview again.");
             }
 
-            if (!_trustedRoots.ContainsNormalized(finalPath))
-            {
-                return FailWrite(
-                    PolicyErrorCodes.PathOutsideTrustedRoots,
-                    "A preview document resolves outside trusted roots; nothing was written.",
-                    "Re-open the workspace under a trusted root that contains every preview path.",
-                    finalPath);
-            }
-
-            prepared.Add((document, finalPath, encoding));
+            candidate = loaded.WithTrackedText(candidate, document.Path, SourceText.From(document.NewText));
+            prepared.Add(new PreparedWrite(document, finalPath, raw, replacement));
         }
 
         var paths = prepared.Select(static r => r.FinalPath).ToArray();
+        var written = new List<PreparedWrite>(prepared.Count);
+        var uncertain = new List<string>(prepared.Count);
+        WorkspaceEditOutcome<long>? failure = null;
+        string? conflict = null;
         using (_options.WriteSuppression.Suppress(paths))
         {
-            var writtenCount = 0;
             try
             {
-                foreach (var (document, finalPath, encoding) in prepared)
+                foreach (var item in prepared)
                 {
-                    FileTextCodec.Write(finalPath, document.NewText, encoding);
-                    writtenCount++;
+                    if (written.Count == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    _options.BeforeApplyFinalPathGate?.Invoke();
+                    if (written.Count == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    var finalPath = PathPolicy.Normalize(item.Document.Path);
+                    if (!_trustedRoots.ContainsNormalized(finalPath)
+                        || !PathPolicy.Comparer.Equals(finalPath, item.FinalPath))
+                    {
+                        failure = FailWrite(
+                            PolicyErrorCodes.PathOutsideTrustedRoots,
+                            "A preview document resolves outside trusted roots; nothing was written.",
+                            "Re-open the workspace under a trusted root that contains every preview path.",
+                            finalPath);
+                        break;
+                    }
+
+                    using var stream = new FileStream(finalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+                    var result = FileTextCodec.CompareAndWrite(stream, item.Expected, item.Replacement,
+                        written.Count == 0 ? cancellationToken : CancellationToken.None);
+                    if (!result.Matched)
+                    {
+                        conflict = item.Document.Path;
+                        failure = FailWrite(
+                            PolicyErrorCodes.PreviewTextMismatch,
+                            "A preview document no longer matches OldText; nothing was written.",
+                            "Call the matching preview tool again on the current snapshot.");
+                        break;
+                    }
+                    if (result.Uncertain)
+                    {
+                        uncertain.Add(item.FinalPath);
+                    }
+                    if (!result.Written)
+                    {
+                        failure = FailWrite(
+                            PolicyErrorCodes.WorkspaceEditApplyFailed,
+                            "Apply failed while writing preview documents: " + result.Error?.Message,
+                            "Retry apply with the same previewId, or preview again if the disk changed.");
+                        break;
+                    }
+                    written.Add(item);
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (OperationCanceledException) when (written.Count == 0 && uncertain.Count == 0)
             {
-                var rolledBack = RollbackDeclaredPaths(loaded, prepared, writtenCount, includeCurrent: true);
-                return FailWrite(
+                throw;
+            }
+            catch (PathPolicyException)
+            {
+                failure = FailWrite(
+                    PolicyErrorCodes.PathOutsideTrustedRoots,
+                    "A preview document path could not be canonicalized; nothing was written.",
+                    "Call the matching preview tool again on the current snapshot under a trusted root.");
+            }
+            catch (Exception ex)
+            {
+                failure = FailWrite(
                     PolicyErrorCodes.WorkspaceEditApplyFailed,
                     "Apply failed while writing preview documents: " + ex.Message,
-                    rolledBack
-                        ? "Retry apply with the same previewId; disk was rolled back to OldText."
-                        : "Retry apply with the same previewId; disk rollback may be incomplete.");
+                    "Retry apply with the same previewId, or preview again if the disk changed.");
             }
 
-            string? failureError = null;
-            string? failureMessage = null;
-            lock (_gate)
+            bool VerifyWrittenPaths()
             {
-                if (_phase != "ready" || !ReferenceEquals(_loaded, loaded) || _epoch != epochAtStart)
+                try
                 {
-                    RevertDeclaredPathsInMemory(loaded, prepared);
-                    failureError = PolicyErrorCodes.PreviewEpochMismatch;
-                    failureMessage = "Workspace epoch changed before apply could commit";
+                    foreach (var item in written)
+                    {
+                        var path = PathPolicy.Normalize(item.Document.Path);
+                        if (!_trustedRoots.ContainsNormalized(path)
+                            || !PathPolicy.Comparer.Equals(path, item.FinalPath)
+                            || !File.ReadAllBytes(path).AsSpan().SequenceEqual(item.Replacement))
+                        {
+                            conflict = item.Document.Path;
+                            failure = FailWrite(
+                                PolicyErrorCodes.PreviewTextMismatch,
+                                "A preview document no longer matches the applied text.",
+                                "Call the matching preview tool again on the current snapshot.");
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    failure = FailWrite(
+                        PolicyErrorCodes.WorkspaceEditApplyFailed,
+                        "Apply failed while verifying preview documents: " + ex.Message,
+                        "Retry apply with the same previewId, or preview again if the disk changed.");
+                    return false;
+                }
+            }
+
+            if (failure is null)
+            {
+                bool workspaceCurrent;
+                bool baseCurrent;
+                lock (_gate)
+                {
+                    workspaceCurrent = _phase == "ready" && ReferenceEquals(_loaded, loaded) && _epoch == expectedEpoch;
+                    baseCurrent = workspaceCurrent && loaded.IsWorkspaceBaseCurrent;
+                }
+                if (!workspaceCurrent)
+                {
+                    failure = FailWrite(
+                        PolicyErrorCodes.PreviewEpochMismatch,
+                        "Workspace epoch changed before apply could commit; disk was rolled back.",
+                        "Call the matching preview tool again on the current snapshot.");
+                }
+                else if (!baseCurrent)
+                {
+                    failure = FailWrite(
+                        PolicyErrorCodes.PreviewTargetMissing,
+                        "A preview document is not in the ready workspace; disk was rolled back.",
+                        "Call the matching preview tool again on the current snapshot.");
                 }
                 else
                 {
-                    var targetsPresent = true;
-                    foreach (var (document, _, _) in prepared)
+                    if (written.Count == 0)
                     {
-                        var newText = SourceText.From(document.NewText);
-                        if (!loaded.TryUpdateDocumentFromText(document.Path, newText)
-                            && !loaded.HasMatchingDocumentText(document.Path, newText)
-                            && !TryReadFSharpSnapshotText(fsharp, document.Path, out _))
-                        {
-                            targetsPresent = false;
-                            break;
-                        }
+                        cancellationToken.ThrowIfCancellationRequested();
                     }
 
-                    if (!targetsPresent || !loaded.IsWorkspaceBaseCurrent)
+                    try
                     {
-                        RevertDeclaredPathsInMemory(loaded, prepared);
-                        failureError = PolicyErrorCodes.PreviewTargetMissing;
-                        failureMessage = "A preview document is not in the ready workspace";
+                        var commit = CommitSnapshot(loaded, expectedEpoch, candidate, fsharp,
+                            captureFSharp: true, force: true,
+                            ct: written.Count == 0 ? cancellationToken : CancellationToken.None,
+                            requireWorkspaceBase: true,
+                            beforePublication: VerifyWrittenPaths);
+                        if (commit.Valid && commit.Committed)
+                        {
+                            return new WorkspaceEditOutcome<long>(commit.Epoch, null);
+                        }
+
+                        lock (_gate)
+                        {
+                            workspaceCurrent = _phase == "ready" && ReferenceEquals(_loaded, loaded) && _epoch == expectedEpoch;
+                            baseCurrent = workspaceCurrent && loaded.IsWorkspaceBaseCurrent;
+                        }
+                        failure ??= FailWrite(
+                                !workspaceCurrent || baseCurrent ? PolicyErrorCodes.PreviewEpochMismatch : PolicyErrorCodes.PreviewTargetMissing,
+                                !workspaceCurrent || baseCurrent
+                                    ? "Workspace epoch changed before apply could commit; disk was rolled back."
+                                    : "A preview document is not in the ready workspace; disk was rolled back.",
+                                "Call the matching preview tool again on the current snapshot.");
                     }
+                    catch (OperationCanceledException) when (written.Count == 0)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (_gate)
+                        {
+                            workspaceCurrent = _phase == "ready" && ReferenceEquals(_loaded, loaded) && _epoch == expectedEpoch;
+                        }
+                        failure = workspaceCurrent
+                            ? FailWrite(
+                                PolicyErrorCodes.WorkspaceEditApplyFailed,
+                                "Apply failed while publishing the workspace snapshot: " + ex.Message,
+                                "Retry apply with the same previewId, or preview again if the disk changed.")
+                            : FailWrite(
+                                PolicyErrorCodes.PreviewEpochMismatch,
+                                "Workspace epoch changed before apply could commit; disk was rolled back.",
+                                "Call the matching preview tool again on the current snapshot.");
+                    }
+
                 }
             }
 
-            if (failureError is not null)
-            {
-                var rolledBack = RewriteDeclaredPaths(prepared, writtenCount, includeCurrent: false);
-                return FailWrite(
-                    failureError,
-                    rolledBack
-                        ? failureMessage + "; disk was rolled back."
-                        : failureMessage + "; disk rollback may be incomplete.",
-                    "Call the matching preview tool again on the current snapshot.");
-            }
+            uncertain.AddRange(RollbackWrites(written));
         }
 
-        CommitEpochWithFSharpSnapshot();
-        lock (_gate)
+        if (uncertain.Count > 0)
         {
-            return new WorkspaceEditOutcome<long>(_epoch, null);
+            return RollbackIncomplete(loaded, expectedEpoch, uncertain);
         }
+
+        if (conflict is not null)
+        {
+            var path = TryNormalize(conflict);
+            if (path is not null && _trustedRoots.ContainsNormalized(path)
+                && prepared.Any(item => PathPolicy.Comparer.Equals(item.FinalPath, path)))
+            {
+                ApplyChangedSourceTexts(loaded, expectedEpoch, fsharp, [path]);
+            }
+        }
+        return failure!.Value;
     }
 
     private static WorkspaceEditOutcome<long> FailWrite(
@@ -514,17 +775,18 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         LoadedSolution loaded,
         FSharpWorkspaceSnapshot? fsharp,
         string path,
+        CancellationToken cancellationToken,
         out string text)
     {
         if (loaded.TryGetDocumentId(path, out var documentId))
         {
             // The path index covers regular and AdditionalDocuments alike
-            // (registered XAML lives in the latter) — mirror TryGetTrackedText.
+            // (registered XAML lives in the latter).
             var document = (TextDocument?)loaded.Solution.GetDocument(documentId)
                 ?? loaded.Solution.GetAdditionalDocument(documentId);
             if (document is not null)
             {
-                text = document.GetTextAsync(CancellationToken.None).GetAwaiter().GetResult().ToString();
+                text = document.GetTextAsync(cancellationToken).GetAwaiter().GetResult().ToString();
                 return true;
             }
         }
@@ -557,17 +819,16 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
     private static bool SameSnapshotPath(string left, string right)
     {
-        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+        if (PathPolicy.Comparer.Equals(left, right))
         {
             return true;
         }
 
         try
         {
-            return string.Equals(
+            return PathPolicy.Comparer.Equals(
                 PathPolicy.Normalize(left),
-                PathPolicy.Normalize(right),
-                StringComparison.OrdinalIgnoreCase);
+                PathPolicy.Normalize(right));
         }
         catch (Exception ex) when (ex is PathPolicyException or ArgumentException)
         {
@@ -575,64 +836,73 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         }
     }
 
-    private static void RevertDeclaredPathsInMemory(
-        LoadedSolution loaded,
-        IReadOnlyList<(WorkspaceEditDocument Document, string FinalPath, Encoding Encoding)> writes)
+    private IReadOnlyList<string> RollbackWrites(IReadOnlyList<PreparedWrite> writes)
     {
-        foreach (var (document, _, _) in writes)
+        var affected = new List<string>();
+        for (var i = writes.Count - 1; i >= 0; i--)
         {
-            loaded.TryUpdateDocumentFromText(document.Path, SourceText.From(document.OldText));
-        }
-    }
-
-    private bool RewriteDeclaredPaths(
-        IReadOnlyList<(WorkspaceEditDocument Document, string FinalPath, Encoding Encoding)> writes,
-        int writtenCount,
-        bool includeCurrent)
-    {
-        var end = Math.Min(writes.Count, includeCurrent ? writtenCount + 1 : writtenCount);
-        var rolledBack = true;
-        for (var i = 0; i < end; i++)
-        {
-            _options.BeforeRollbackWrite?.Invoke();
+            var item = writes[i];
             try
             {
-                FileTextCodec.Write(writes[i].FinalPath, writes[i].Document.OldText, writes[i].Encoding);
+                _options.BeforeRollbackWrite?.Invoke();
+                var path = PathPolicy.Normalize(item.Document.Path);
+                if (!_trustedRoots.ContainsNormalized(path) || !PathPolicy.Comparer.Equals(path, item.FinalPath))
+                {
+                    affected.Add(item.FinalPath);
+                    continue;
+                }
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+                var result = FileTextCodec.CompareAndWrite(stream, item.Replacement, item.Expected);
+                if (!result.Written && (result.Observed is null || !result.Observed.AsSpan().SequenceEqual(item.Expected)))
+                {
+                    affected.Add(item.FinalPath);
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception)
             {
-                rolledBack = false;
+                affected.Add(item.FinalPath);
             }
         }
-
-        return rolledBack;
+        return affected;
     }
 
-    private bool RollbackDeclaredPaths(
-        LoadedSolution loaded,
-        IReadOnlyList<(WorkspaceEditDocument Document, string FinalPath, Encoding Encoding)> writes,
-        int writtenCount,
-        bool includeCurrent)
+    private WorkspaceEditOutcome<long> RollbackIncomplete(LoadedSolution loaded, long epoch, IReadOnlyList<string> affected)
     {
-        var rolledBack = RewriteDeclaredPaths(writes, writtenCount, includeCurrent);
-        RevertDeclaredPathsInMemory(loaded, writes);
-        return rolledBack;
+        const string message = "Workspace Edit rollback was incomplete; workspace must be reopened.";
+        lock (_gate)
+        {
+            if (_phase == "ready" && ReferenceEquals(_loaded, loaded) && _epoch == epoch)
+            {
+                AdvanceEpochUnlocked();
+                _publishedSolution = null;
+                _phase = "failed";
+                _errorCode = PolicyErrorCodes.WorkspaceEditRollbackIncomplete;
+                _error = message;
+            }
+        }
+        return new WorkspaceEditOutcome<long>(0, new PolicyErrorDto
+        {
+            Error = PolicyErrorCodes.WorkspaceEditRollbackIncomplete,
+            Message = message,
+            SuggestedAction = "Inspect affected files, reopen the workspace, and preview again.",
+            AffectedPaths = affected.Distinct(PathPolicy.Comparer).ToArray()
+        });
     }
 
     /// <summary>
     /// Drift fallback (ADR-0002): compare disk vs workspace; repair source mismatches; bump epoch when repaired.
     /// Disk I/O runs outside <c>_gate</c>; mutations are serialized under the gate.
     /// </summary>
-    public WorkspaceCheckDriftResultDto CheckDrift()
+    public WorkspaceCheckDriftResultDto CheckDrift(CancellationToken ct = default)
     {
-        if (!TryEnterWriteLock())
+        if (!TryEnterWriteLock(ct))
         {
             return DriftNotReady();
         }
 
         try
         {
-            return CheckDriftWhileWriteLocked();
+            return CheckDriftWhileWriteLocked(ct);
         }
         finally
         {
@@ -640,10 +910,12 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         }
     }
 
-    private WorkspaceCheckDriftResultDto CheckDriftWhileWriteLocked()
+    private WorkspaceCheckDriftResultDto CheckDriftWhileWriteLocked(CancellationToken ct)
     {
         LoadedSolution loaded;
         string? openedPath;
+        long baseEpoch;
+        FSharpWorkspaceSnapshot? previousFs;
         lock (_gate)
         {
             if (_phase != "ready" || _loaded is null)
@@ -659,6 +931,8 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
             loaded = _loaded;
             openedPath = _openedPath;
+            baseEpoch = _epoch;
+            previousFs = _fsharpSnapshot;
         }
 
         var extras = loaded.TrackedProjectFilePaths
@@ -674,13 +948,16 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         // read below stays trusted-roots-only, so toolchain documents are never
         // Repaired — the remedy is workspace_open, which re-runs MSBuild.
         var toolchainRoots = ToolchainRoots.Discover();
+        // Drift indexes canonical paths and re-resolves each document's current target
+        // immediately before reading it. The allowance only needs a prefix check.
         var detected = loaded.DetectDrift(
             extras,
-            path => _trustedRoots.Contains(path) || toolchainRoots.Contains(path));
+            path => _trustedRoots.ContainsNormalized(path) || toolchainRoots.ContainsNormalized(path), ct);
 
         var repairTexts = new Dictionary<string, string>(PathPolicy.Comparer);
         foreach (var drift in detected)
         {
+            ct.ThrowIfCancellationRequested();
             if (drift.Kind == "ContentMismatch"
                 && LoadedSolution.IsSourceFile(drift.Path)
                 && LoadedSolution.TryReadTrustedDiskText(drift.Path, _trustedRoots, out var diskText))
@@ -694,55 +971,49 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         }
 
         _options.BeforeDriftRepairForTests?.Invoke();
+        ct.ThrowIfCancellationRequested();
 
-        IReadOnlyList<DocumentDrift> drifts;
-        long epoch;
-        var repaired = false;
-        lock (_gate)
+        var plan = loaded.PlanSourceRepairs(detected, repairTexts, ct);
+        var commit = CommitSnapshot(loaded, baseEpoch, plan.Solution, previousFs,
+            captureFSharp: true, ct: ct);
+        if (!commit.Valid)
         {
-            if (!ReferenceEquals(_loaded, loaded) || _phase != "ready")
+            return new WorkspaceCheckDriftResultDto
             {
-                return new WorkspaceCheckDriftResultDto
+                Epoch = commit.Epoch,
+                Drifted = detected.Select(ToDto).ToArray(),
+                SuggestedAction =
+                    "Workspace changed during drift check; call workspace_check_drift again."
+            };
+        }
+
+        var drifts = plan.Drifts.ToList();
+        if (commit.Committed)
+        {
+            foreach (var path in commit.FSharpChanges)
+            {
+                if (!drifts.Any(d => PathPolicy.Comparer.Equals(d.Path, path)))
                 {
-                    Epoch = _epoch,
-                    Drifted = detected.Select(ToDto).ToArray(),
-                    SuggestedAction =
-                        "Workspace changed during drift check; call workspace_check_drift again."
-                };
+                    drifts.Add(new DocumentDrift(path, "ContentMismatchRepaired", Repaired: true));
+                }
             }
-
-            drifts = loaded.RepairSourceDrifts(detected, repairTexts);
-            repaired = drifts.Any(static d => d.Repaired);
-            epoch = _epoch;
-        }
-
-        if (repaired)
-        {
-            CommitEpochWithFSharpSnapshot();
-            lock (_gate)
-            {
-                epoch = _epoch;
-            }
-        }
-        else
-        {
-            CaptureFSharpOutsideGate();
         }
 
         var projectDrift = drifts.Any(d =>
-            !d.Repaired && (d.Kind is "ProjectFileChanged" || LoadedSolution.IsProjectOrSolutionFile(d.Path)));
+            !d.Repaired && (d.Kind is "ProjectFileChanged" || LoadedSolution.IsProjectOrSolutionFile(d.Path)
+                || (d.Kind == "MissingOnDisk" && LoadedSolution.IsSourceFile(d.Path))));
 
         var suggested = drifts.Count == 0
             ? "Workspace matches disk for tracked documents."
             : drifts.Any(static d => d.Repaired) && !projectDrift
                 ? "Source drifts were repaired and the workspace epoch advanced; retry queries without stale cursors."
                 : projectDrift
-                    ? "Project or solution files drifted; call workspace_open on the same path to fully reload."
+                    ? "Project, solution, or tracked source files drifted; call workspace_open on the same path to fully reload."
                     : "Inspect drifted paths; source mismatches that could not be repaired may need workspace_open.";
 
         return new WorkspaceCheckDriftResultDto
         {
-            Epoch = epoch,
+            Epoch = commit.Epoch,
             Drifted = drifts.Select(ToDto).ToArray(),
             SuggestedAction = suggested
         };
@@ -774,29 +1045,6 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
             return;
         }
 
-        var needsReload = filtered.Any(LoadedSolution.IsProjectOrSolutionFile);
-        if (needsReload)
-        {
-            string? reopen;
-            lock (_gate)
-            {
-                reopen = _openedPath;
-            }
-
-            if (reopen is not null && !_disposed)
-            {
-                try
-                {
-                    BeginOpen(reopen);
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            }
-
-            return;
-        }
-
         Interlocked.Increment(ref _applyChangedPathsWaiting);
         var acquired = false;
         try
@@ -813,76 +1061,130 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
             return;
         }
 
+        string? reopen = null;
+        long generation = 0;
+        LoadedSolution? expectedLoaded = null;
         try
         {
             if (!_disposed)
             {
-                ApplyChangedSourceTexts(filtered);
+                LoadedSolution? loaded;
+                long epoch;
+                FSharpWorkspaceSnapshot? previous;
+                lock (_gate)
+                {
+                    loaded = _phase == "ready" ? _loaded : null;
+                    epoch = _epoch;
+                    previous = _fsharpSnapshot;
+                    generation = _generation;
+                    reopen = _openedPath;
+                }
+
+                if (filtered.Any(LoadedSolution.IsProjectOrSolutionFile))
+                {
+                    expectedLoaded = null;
+                }
+                else if (loaded is not null && filtered.Any(path => IsCompileMembershipChange(loaded, path)))
+                {
+                    expectedLoaded = loaded;
+                }
+                else
+                {
+                    reopen = null;
+                    if (loaded is not null)
+                    {
+                        ApplyChangedSourceTexts(loaded, epoch, previous, filtered);
+                    }
+                }
             }
         }
         finally
         {
             ReleaseWriteLock();
         }
+
+        if (reopen is not null)
+        {
+            try
+            {
+                BeginOpenIfCurrent(reopen, generation, expectedLoaded);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
-    private void ApplyChangedSourceTexts(string[] filtered)
+    private static bool IsCompileMembershipChange(LoadedSolution loaded, string path)
     {
-        var diskTexts = new Dictionary<string, string>(PathPolicy.Comparer);
+        var extension = Path.GetExtension(path);
+        var language = extension.Equals(".cs", StringComparison.OrdinalIgnoreCase)
+            ? LanguageNames.CSharp
+            : extension.Equals(".vb", StringComparison.OrdinalIgnoreCase)
+                ? LanguageNames.VisualBasic
+                : null;
+        if (language is null)
+        {
+            return false;
+        }
+
+        if (loaded.TryGetDocumentId(path, out var id))
+        {
+            var document = loaded.Solution.GetDocument(id);
+            return document is not null && document.Project.Language == language
+                && !IsBuildOutputPath(document.Project, path) && !File.Exists(path);
+        }
+
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        return loaded.Solution.Projects.Any(project =>
+            project.Language == language && IsUnderProjectDirectory(project, path) && !IsBuildOutputPath(project, path));
+    }
+
+    private static bool IsUnderProjectDirectory(Project project, string path)
+    {
+        var directory = project.FilePath is null ? null : Path.GetDirectoryName(project.FilePath);
+        var normalized = directory is null ? null : TryNormalize(directory);
+        return normalized is not null && PathPolicy.IsUnderRoot(path, normalized);
+    }
+
+    private static bool IsBuildOutputPath(Project project, string path)
+    {
+        var directory = project.FilePath is null ? null : Path.GetDirectoryName(project.FilePath);
+        var normalized = directory is null ? null : TryNormalize(directory);
+        if (normalized is null || !PathPolicy.IsUnderRoot(path, normalized))
+        {
+            return false;
+        }
+
+        return Path.GetRelativePath(normalized, path)
+            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .Any(part => part.Equals("bin", StringComparison.OrdinalIgnoreCase)
+                || part.Equals("obj", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void ApplyChangedSourceTexts(
+        LoadedSolution loaded, long epoch, FSharpWorkspaceSnapshot? previous, string[] filtered)
+    {
+        var candidate = loaded.Solution;
         foreach (var path in filtered)
         {
             if (LoadedSolution.TryReadTrustedDiskText(path, _trustedRoots, out var diskText))
             {
-                diskTexts[path] = diskText;
+                candidate = loaded.WithTrackedText(candidate, path, SourceText.From(diskText));
             }
         }
 
-        var bumped = false;
-        lock (_gate)
+        var fsharpPath = filtered.Any(path =>
+            path.EndsWith(".fs", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".fsi", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".fsx", StringComparison.OrdinalIgnoreCase));
+        if (!ReferenceEquals(candidate, loaded.Solution) || fsharpPath)
         {
-            if (_phase != "ready" || _loaded is null)
-            {
-                return;
-            }
-
-            var changed = false;
-            foreach (var (path, text) in diskTexts)
-            {
-                if (_loaded.TryUpdateDocumentFromText(path, SourceText.From(text)))
-                {
-                    changed = true;
-                }
-                else if (LoadedSolution.IsSourceFile(path) &&
-                         (path.EndsWith(".fs", StringComparison.OrdinalIgnoreCase) ||
-                          path.EndsWith(".fsi", StringComparison.OrdinalIgnoreCase)))
-                {
-                    changed = true;
-                }
-            }
-
-            foreach (var path in filtered)
-            {
-                if (diskTexts.ContainsKey(path))
-                {
-                    continue;
-                }
-
-                if (path.EndsWith(".fs", StringComparison.OrdinalIgnoreCase) ||
-                    path.EndsWith(".fsi", StringComparison.OrdinalIgnoreCase))
-                {
-                    changed = true;
-                }
-            }
-
-            if (changed)
-            {
-                bumped = true;
-            }
-        }
-
-        if (bumped)
-        {
-            CommitEpochWithFSharpSnapshot();
+            CommitSnapshot(loaded, epoch, candidate, previous, captureFSharp: true);
         }
     }
 
@@ -1026,14 +1328,19 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
             var loaded = await _loader.OpenAsync(path, progress, ct).ConfigureAwait(false);
 
-            await MsBuildSolutionLoader.EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+            // The built-in loader has already checked the graph before reading analyzer metadata.
+            // Check it here when the loader did not validate it against the host's roots.
+            if (_loader is not MsBuildSolutionLoader msBuildLoader || !msBuildLoader.ValidatesGraphFor(_trustedRoots))
+            {
+                await MsBuildSolutionLoader.EnsureGraphOrDisposeAsync(loaded, _trustedRoots).ConfigureAwait(false);
+            }
 
             // Issue #549: MSBuildWorkspace hands out lazy AnalyzerFileReference instances
             // whose loader memory-maps (and locks) the analyzer DLL the first time
             // analyzers or generators materialize. After the graph gate has vetted every
             // analyzer path, swap them for byte-loaded references — the DLL can be
-            // overwritten by a user-side build mid-session, and CommitEpochWithFSharpSnapshot
-            // refreshes the bytes. Best-effort: failure keeps the original references.
+            // overwritten by a user-side build mid-session; snapshot publication refreshes
+            // the bytes. Best-effort: failure keeps the original references.
             try
             {
                 loaded.ConvertToNonLockingAnalyzerReferences(AnalyzerReadAllowance());
@@ -1092,7 +1399,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 }
             }
 
-            CaptureFSharpOutsideGate();
+            CaptureFSharpOutsideGate(initialLoad: true);
             StartWatcherForLoaded(loaded);
             lock (_gate)
             {
@@ -1172,6 +1479,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
     {
         var roots = loaded.TrackedDocumentPaths
             .Select(static p => Path.GetDirectoryName(p))
+            .Concat(loaded.Solution.Projects.Select(static p => Path.GetDirectoryName(p.FilePath)))
             .Where(static d => !string.IsNullOrWhiteSpace(d))
             .Cast<string>()
             .Distinct(PathPolicy.Comparer)
@@ -1293,6 +1601,8 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 "Documents and analyzers under toolchain roots (NuGet package cache, dotnet install) are already allowed; " +
                 "add a trusted root that covers the remaining escaped project/document path, or open a .slnf that excludes it; " +
                 "do not keep polling workspace_status.",
+            "failed" when _errorCode == PolicyErrorCodes.WorkspaceEditRollbackIncomplete =>
+                "Inspect affected files, call workspace_open again, then preview again.",
             "failed" => "Inspect error; call workspace_open again with a corrected path if needed.",
             "cancelled" => "Previous load was cancelled; call workspace_open to start a new load.",
             _ => "Call workspace_status."
@@ -1343,6 +1653,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
             cts = new CancellationTokenSource();
             _warmCts = cts;
+            Volatile.Write(ref _lastWorkspaceQuery, Stopwatch.GetTimestamp());
             lru = _compilationLru;
             epoch = _epoch;
             fsharpSnapshot = _fsharpSnapshot;
@@ -1391,7 +1702,10 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
                 xamlUsageSource: _xamlUsageSource);
             foreach (var project in SelectWarmProjects(loaded.Solution, openedPath, lru.Capacity ?? 50))
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                // Give the queries that follow workspace readiness priority over
+                // background compilation, including the first project.
+                await WaitForWarmIdleAsync(cancellationToken).ConfigureAwait(false);
+
                 try
                 {
                     await session.GetCompilationAsync(project.Id, cancellationToken).ConfigureAwait(false);
@@ -1407,6 +1721,22 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         catch
         {
             // Warm is best-effort; never flip phase to failed.
+        }
+    }
+
+    private async Task WaitForWarmIdleAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var elapsed = Stopwatch.GetElapsedTime(Volatile.Read(ref _lastWorkspaceQuery));
+            var remaining = BackgroundWarmIdleInterval - elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            await Task.Delay(remaining, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1573,7 +1903,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
         _writeMutex.Dispose();
     }
 
-    private bool TryEnterWriteLock()
+    private bool TryEnterWriteLock(CancellationToken ct = default)
     {
         if (_disposed)
         {
@@ -1582,7 +1912,7 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
 
         try
         {
-            _writeMutex.Wait();
+            _writeMutex.Wait(ct);
         }
         catch (ObjectDisposedException)
         {
@@ -1647,5 +1977,3 @@ public sealed class WorkspaceHost : IWorkspaceEditWriter, IAsyncDisposable
             "Workspace is not ready; apply did not write.",
             "Call workspace_status until ready, then preview and apply again.");
 }
-
-

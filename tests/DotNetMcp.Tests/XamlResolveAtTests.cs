@@ -13,6 +13,57 @@ namespace DotNetMcp.Tests;
 /// </summary>
 public class XamlResolveAtTests
 {
+    [Fact]
+    public async Task xaml_position_validation_matches_source_coordinates()
+    {
+        var root = CreateTempDir("xaml-positions");
+        try
+        {
+            await using var fx = await OpenAvaloniaFixtureAsync(root);
+            var path = Path.Combine(root, "MainWindow.axaml");
+            Assert.Equal(PolicyErrorCodes.InvalidPosition, (await ResolveAtErrorAsync(fx, path, 0, 1)).Error);
+            Assert.Equal(PolicyErrorCodes.InvalidPosition, (await ResolveAtErrorAsync(fx, path, 1, 0)).Error);
+            Assert.Equal(PolicyErrorCodes.InvalidPosition, (await ResolveAtErrorAsync(fx, path, -1, 1)).Error);
+            Assert.Equal(PolicyErrorCodes.InvalidPosition, (await ResolveAtErrorAsync(fx, path, 9999, 1)).Error);
+            Assert.Equal(PolicyErrorCodes.NoSymbolAtPosition, (await ResolveAtErrorAsync(fx, path, 1, 1)).Error);
+            Assert.Equal(PolicyErrorCodes.NoSymbolAtPosition, (await ResolveAtErrorAsync(fx, path, 1, 9999)).Error);
+            var outside = Path.Combine(Path.GetTempPath(), "outside-" + Guid.NewGuid().ToString("N") + ".axaml");
+            Assert.Equal(PolicyErrorCodes.PathOutsideTrustedRoots, (await ResolveAtErrorAsync(fx, outside, 0, 0)).Error);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task xaml_position_never_issues_unverified_name_only_binding_handle()
+    {
+        const string markup = """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:c="clr-namespace:SampleControls"
+                    x:Class="SampleApp.MainWindow">
+                <c:FancyButton x:Name="Box" Label="Hi" />
+                <TextBlock Text="{Binding UnrelatedTitle, ElementName=Box}" />
+            </Window>
+            """;
+        var root = CreateTempDir("xaml-unverified");
+        try
+        {
+            await using var fx = await OpenAvaloniaFixtureAsync(root, ("Other.axaml", markup));
+            var path = Path.Combine(root, "Other.axaml");
+            var position = TokenAt(path, "{Binding UnrelatedTitle, ElementName=Box}", "UnrelatedTitle");
+            var error = await ResolveAtErrorAsync(fx, path, position.Line, position.Column);
+            Assert.Equal(PolicyErrorCodes.NoSymbolAtPosition, error.Error);
+            Assert.Contains("Unverified", error.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     private const string Axaml = """
         <Window xmlns="https://github.com/avaloniaui"
                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"

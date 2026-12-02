@@ -1,8 +1,8 @@
 # Spike S10 结论：F# 跨项目符号查找（FCS）
 
 验证环境：FSharp.Compiler.Service **43.12.402**（与产品同版）、Windows、.NET 10（SDK 10.0.303）。
-测试：`dotnet test src/S10.Verification -c Release` —— **17/17 通过**。
-fixture：`%TEMP%/s10-fsx` 下实体化 two/（FsLib←FsApp）与 three/（FsLib←FsMid←FsTop）两条链；
+历史测试：`dotnet test src/S10.Verification -c Release` —— **17/17 通过**；本次 TimingTests 和 OptionsIdentity 窄 gate 为 **4/4**，见 Q3。
+fixture：`%TEMP%/s10-fsx` 下实体化 two/（FsLib←FsApp）与 three/；历史 three/ 同时有 FsTop→FsMid、FsMid→FsLib 和 FsTop→FsLib，并非严格链。新实验使用严格的 FsTop→FsMid→FsLib；
 源拷自 `tests/fixtures/FsharpCrossProject` 并加了 `IShape`/`Coin`（跨项目接口实现）与参数化 caller。
 产品逻辑逐字复制进 `ProductLogic.cs`（BuildCompilerArgs/CompilerReferences/签名格式化/SameSymbol/
 FindEnclosingDefinition/rename 切片），`FcsHost` 复制 checker + DocumentSource + NotifyFileChanged 管线。
@@ -18,7 +18,7 @@ FindEnclosingDefinition/rename 切片），`FcsHost` 复制 checker + DocumentSo
 | 依赖输出缺失时 | **0 诊断**（FSharpReference 替代程序集解析） | FS0078 + FS0039 级联（今日的 `DependencyOutputNotBuilt` 正解释它） |
 | 非 F# 依赖（如 C# lib） | FSharpReference 装不了 → 缺失仍 FS0078 | 同 —— 都需要真文件 |
 | 两项目耗时（本机粗测） | 冷 408ms（整图一次 check）；暖 lib=220ms → app=46ms | `dotnet build`(增量) ≈1017ms 或 `checker.Compile` ≈1373ms，+ app check 150–330ms |
-| 三项目链（FsLib←FsMid←FsTop） | 逐项目暖 239+119+119=477ms；只查顶层冷启 173ms | ——（需先逐层 build；本 spike 未测） |
+| 历史三项目图（含额外 FsTop→FsLib 边） | 逐项目暖 239+119+119=477ms；只查顶层冷启 173ms | ——（需先逐层 build；本 spike 未测）；严格链另见 Q3 |
 
 **核心结论：两条路线下符号匹配都成立** —— FCS 43 的 `IsEffectivelySameAs`/`GetUsesOfSymbol`
 按逻辑身份判同，对「源 check 的符号 vs 依赖项目里 dll 导入/内存引用的符号」一视同仁。
@@ -62,25 +62,33 @@ FindEnclosingDefinition/rename 切片），`FcsHost` 复制 checker + DocumentSo
 
 ### Q3 — 耗时与 soft budget
 
-数字（`%TEMP%/s10-fsx/TIMING.txt`，本机单次粗测）：
+历史数字（`%TEMP%/s10-fsx/TIMING.txt`，本机单次粗测；three 含额外 FsTop→FsLib 边，非严格链）：
 
 ```
 two/A cold  : 408 ms（app check 内联检查 FsLib 整图）
-two/A warm  : lib=220 ms → app=46 ms（同一 checker + 同一 options 实例命中缓存）
+two/A warm  : lib=220 ms → app=46 ms（同一 checker，先检查 lib；耗时本身不证明缓存命中）
 two/B       : dotnet build FsLib=1017 ms(增量) + app check=330 ms
 two/B(fsc)  : checker.Compile FsLib=1373 ms + app check=151 ms
 three/A warm: lib=239, mid=119, top=119（和=477 ms）
 three/A cold: 只查 top 整图 = 173 ms
 ```
 
-- A 没有构建步骤；成本随依赖源总量增长，且**一个 checker 实例内只付一次**（缓存按 options 键）。
+- A 没有构建步骤；以上单次耗时不能证明 checker 缓存键或复用次数。
 - B 的成本外置到 msbuild/fsc；check 本身与 A 同量级。
 - soft budget（`soft_budget_gates_sequential_cross_project_scan`）：一个 `Stopwatch` 跨
   「定义项目 → 各依赖项目」的顺序扫描共享，`clock.Elapsed >= budget` 即置 `truncatedByBudget`；
   `budget=0` 时第二个项目 0 命中 + truncated=True。check 本身不入预算 —— 与产品现行
   （FindReferencesAsync 在 check 完后才开表）一致。
-- 性能注意：route A 要求把**同一个 `FSharpProjectOptions` 实例**放进 `FSharpReference`，
-  否则 checker 缓存不命中（46ms vs 408ms 的差距）。
+- options 身份与文件结果缓存由独立的 `OptionsIdentityTests` 检查；该接缝不证明全部 project-check 缓存内部机制。
+
+**严格链新证据**（全新临时目录、同一 FCS 版本，单次采样；原始结果在该次 `dotnet test` 输出和独立 `%TEMP%/s10-fsx/TIMING.txt`）：
+
+- `FsTop.fsproj` 和 top 的 `-r:` / `ReferencedProjects` 仅指向 FsMid；FsMid 同样仅指向 FsLib。三个项目输出和引用键 DLL 均不存在。
+- 原 top 的 `viaLib` 直接命名间接依赖时得到 **FS0039**（第 5 行，另有一个 error-recovery 诊断）；它不是无诊断的传递命名访问。
+- top 仅调用 `FsMid.Extra.tripleThenBump` 时，冷和暖检查均无错误，top 命中该方法，mid 的检查命中 `FsLib.Core.doubleThenBump`。观察值：冷 top 180ms；暖 lib 140ms、mid 27ms、top 11ms，仅为耗时记录。
+- 再以全新 TEMP 仅运行严格链（不运行会构建 two/ 的测试），fixture 目录递归检查到 **0 个 DLL**；冷 top 170ms，暖 lib 147ms、mid 11ms、top 22ms，仍只是单次观察值。
+- 新 checker 去掉 mid→lib 的 `-r:` 与 `ReferencedProjects` 后，mid 出现 **FS0039**，说明正向实验没有靠隐藏直连通过。
+- 独立文件结果缓存实验使用同一 `ISourceText` 和 fileVersion=1：原 options **true**，保留所有字段但新建外层记录的 clone **true**，不同 project key **false**。这只描述 `TryGetRecentCheckResultsForFile`，不能推断所有 project-check 缓存。
 
 ### Q4 — rename 跨项目文本改写
 

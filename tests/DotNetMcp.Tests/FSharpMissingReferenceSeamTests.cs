@@ -36,7 +36,9 @@ public class FSharpMissingReferenceSeamTests
                 new Dictionary<string, object?> { ["projectId"] = fsId });
             Assert.True(diagnostics.IsError is not true, InProcessMcpFixture.TextOf(diagnostics));
             var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(diagnostics);
-            Assert.Contains(page.Items, d => d.Id == "DependencyOutputNotBuilt");
+            var missing = Assert.Single(page.Items, d => d.Id == "DependencyOutputNotBuilt");
+            Assert.Null(missing.Start);
+            Assert.Null(missing.Length);
             Assert.Contains(page.MissingDependencyOutputs ?? [], name =>
                 name.Contains("CsDep", StringComparison.OrdinalIgnoreCase));
             // An unbuilt project output is the same structural degraded signal (issue #560).

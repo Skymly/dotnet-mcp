@@ -136,6 +136,7 @@ public class TrustedRootsStartupSeamTests
             process.StartInfo.FileName = "dotnet";
             process.StartInfo.ArgumentList.Add(serverDll);
             process.StartInfo.ArgumentList.Add("--roots=" + root);
+            process.StartInfo.RedirectStandardInput = true;
             process.StartInfo.RedirectStandardError = true;
             process.StartInfo.RedirectStandardOutput = true;
             process.StartInfo.UseShellExecute = false;
@@ -145,8 +146,17 @@ public class TrustedRootsStartupSeamTests
 
             var stderrTask = process.StandardError.ReadToEndAsync();
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            process.StandardInput.Close(); // EOF ends this stdio session independently of the test runner's input.
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            await process.WaitForExitAsync(timeout.Token);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                throw;
+            }
             var stderr = await stderrTask;
             await stdoutTask;
             Assert.Equal(0, process.ExitCode);

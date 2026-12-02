@@ -19,7 +19,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
     private readonly ConcurrentDictionary<(long Epoch, string Path), FSharpProjectOptions> _projectOptions = new(EpochPathComparer.Instance);
     private readonly ConcurrentDictionary<long, int> _epochsInFlight = new();
     private readonly AsyncLocal<long?> _currentEpoch = new();
-    private readonly FSharpChecker _checker;
+    private readonly Lazy<FSharpChecker> _checker;
 
     internal int FileChangeNotifications { get; private set; }
 
@@ -41,8 +41,15 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
     public FSharpSymbolQueryService(SoftBudgetOptions? softBudgets = null)
     {
         _softBudgets = softBudgets ?? SoftBudgetOptions.Default;
+        // The adapter is registered for every workspace. Create the compiler only
+        // when a request needs F# options or semantic checking.
+        _checker = new Lazy<FSharpChecker>(CreateChecker);
+    }
+
+    private FSharpChecker CreateChecker()
+    {
         var documentSource = FuncConvert.FromFunc<string, FSharpAsync<FSharpOption<ISourceText>?>>(TryReadSnapshot);
-        _checker = FSharpChecker.Create(
+        return FSharpChecker.Create(
             null,
             FSharpOption<bool>.Some(true),
             null,
@@ -376,7 +383,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             }
 
             await FSharpAsync.StartAsTask(
-                    _checker.NotifyFileChanged(path, options, userOpName: null),
+                    _checker.Value.NotifyFileChanged(path, options, userOpName: null),
                     taskCreationOptions: null,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
@@ -385,7 +392,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
         }
 
         var check = await FSharpAsync.StartAsTask(
-                _checker.ParseAndCheckProject(options, userOpName: null),
+                _checker.Value.ParseAndCheckProject(options, userOpName: null),
                 taskCreationOptions: null,
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
@@ -393,6 +400,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
         var projectId = project.ProjectId;
         var items = new List<FSharpCatalogItem>();
         WalkEntities(projectId, check.AssemblySignature.Entities, sources, items);
+        AddImplementationMembers(projectId, check, sources, items, cancellationToken);
         return (items, check, sources);
     }
 
@@ -513,7 +521,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             project.Documents.Select(d => d.Path),
             project.Defines,
             extraReferences ?? project.References);
-        return _checker.GetProjectOptionsFromCommandLineArgs(projectFile, argv, null, null, null);
+        return _checker.Value.GetProjectOptionsFromCommandLineArgs(projectFile, argv, null, null, null);
     }
 
     private static void WalkEntities(
@@ -536,9 +544,39 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             }
 
             var members = new List<FSharpCatalogItem>();
+            foreach (var field in entity.FSharpFields.Where(field => !field.IsCompilerGenerated))
+            {
+                members.Add(new FSharpCatalogItem(
+                    projectId,
+                    fullName + "." + field.DisplayName,
+                    "Field",
+                    field.DisplayName,
+                    fullName,
+                    IsContainer: false,
+                    Locations: LocationsOf(field.DeclarationLocation, sources),
+                    Members: [],
+                    Symbol: field));
+            }
+
+            foreach (var unionCase in entity.UnionCases)
+            {
+                members.Add(new FSharpCatalogItem(
+                    projectId,
+                    fullName + "." + unionCase.DisplayName,
+                    "UnionCase",
+                    unionCase.DisplayName,
+                    fullName,
+                    IsContainer: false,
+                    Locations: LocationsOf(unionCase.DeclarationLocation, sources),
+                    Members: [],
+                    Symbol: unionCase));
+            }
+
             foreach (var member in entity.MembersFunctionsAndValues)
             {
-                if (member.IsCompilerGenerated || member.IsPropertyGetterMethod || member.IsPropertySetterMethod)
+                if (member.IsCompilerGenerated || member.IsPropertyGetterMethod || member.IsPropertySetterMethod ||
+                    members.Any(existing => existing.DisplayName == member.DisplayName &&
+                        existing.Symbol is FSharpField or FSharpUnionCase))
                 {
                     continue;
                 }
@@ -560,7 +598,8 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
                     fullName,
                     IsContainer: false,
                     Locations: LocationsOf(member.DeclarationLocation, sources),
-                    Members: []));
+                    Members: [],
+                    Symbol: member));
             }
 
             var baseName = TryBaseTypeName(entity);
@@ -576,9 +615,60 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
                 Members: members,
                 BaseTypeName: baseName,
                 InterfaceNames: interfaces,
-                IsInterface: entity.IsInterface));
+                IsInterface: entity.IsInterface,
+                Symbol: entity));
 
             WalkEntities(projectId, entity.NestedEntities, sources, sink);
+        }
+    }
+
+    private static void AddImplementationMembers(
+        string projectId,
+        FSharpCheckProjectResults check,
+        IReadOnlyList<(string Path, string Text)> sources,
+        List<FSharpCatalogItem> items,
+        CancellationToken cancellationToken)
+    {
+        foreach (var use in check.GetAllUsesOfAllSymbols(FSharpOption<CancellationToken>.Some(cancellationToken)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((!use.IsFromDefinition && !use.IsFromDispatchSlotImplementation) ||
+                use.Symbol is not FSharpMemberOrFunctionOrValue member ||
+                !member.IsOverrideOrExplicitInterfaceImplementation ||
+                member.DeclaringEntity is not { } declaringEntity)
+            {
+                continue;
+            }
+
+            var owner = declaringEntity.Value;
+            var index = items.FindIndex(item =>
+                item.Symbol is FSharpEntity entity && entity.IsEffectivelySameAs(owner));
+            if (index < 0)
+            {
+                continue;
+            }
+            var container = items[index];
+            if (container.Members.Any(existing => SameSymbol(member, existing)))
+            {
+                continue;
+            }
+
+            var signature = MemberFullName(owner, member);
+            if (container.Members.Any(existing => existing.SignatureQualifiedName == signature))
+            {
+                signature += "@" + member.DeclarationLocation.StartLine + ":" + member.DeclarationLocation.StartColumn;
+            }
+            var implementation = new FSharpCatalogItem(
+                projectId,
+                signature,
+                MemberKind(member),
+                member.DisplayName,
+                EntityFullName(owner),
+                IsContainer: false,
+                Locations: LocationsOf(member.DeclarationLocation, sources),
+                Members: [],
+                Symbol: member);
+            items[index] = container with { Members = [.. container.Members, implementation] };
         }
     }
 
@@ -633,11 +723,18 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             LanguageAdapters.FSharpLanguage,
             item.ProjectId,
             item.SignatureQualifiedName);
+        var accessibility = item.Symbol?.Accessibility;
+        var visibility = accessibility is null ? "NotApplicable"
+            : accessibility.IsPrivate ? "Private"
+            : accessibility.IsInternal ? "Internal"
+            : accessibility.IsProtected ? "Protected"
+            : accessibility.IsPublic ? "Public"
+            : "NotApplicable";
         var summary = new SymbolSummary(
             Kind: item.Kind,
             DisplayName: item.DisplayName,
             ContainingSymbol: item.ContainingSymbol,
-            Accessibility: "Public",
+            Accessibility: visibility,
             ProjectId: item.ProjectId,
             Language: LanguageAdapters.FSharpLanguage);
         return new SymbolResolveSuccess(handle.Format(), summary);
@@ -1252,7 +1349,8 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
         IReadOnlyList<FSharpCatalogItem> Members,
         string? BaseTypeName = null,
         IReadOnlyList<string>? InterfaceNames = null,
-        bool IsInterface = false);
+        bool IsInterface = false,
+        FSharpSymbol? Symbol = null);
 
     private static IEnumerable<FSharpCatalogItem> FlattenCatalog(IEnumerable<FSharpCatalogItem> items)
     {

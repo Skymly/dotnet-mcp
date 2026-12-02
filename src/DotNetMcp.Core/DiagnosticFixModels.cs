@@ -2,6 +2,7 @@ namespace DotNetMcp.Core;
 
 public sealed record DiagnosticFixItem(
     int FixIndex,
+    string ActionId,
     string Title,
     string? EquivalenceKey);
 

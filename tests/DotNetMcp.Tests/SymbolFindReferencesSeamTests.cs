@@ -1,10 +1,15 @@
 using DotNetMcp.Core;
 using DotNetMcp.Server;
+using Xunit.Abstractions;
 
 namespace DotNetMcp.Tests;
 
 public class SymbolFindReferencesSeamTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public SymbolFindReferencesSeamTests(ITestOutputHelper output) => _output = output;
+
     [Fact]
     public async Task symbol_find_references_default_scope_includes_dependents()
     {
@@ -132,6 +137,26 @@ public class SymbolFindReferencesSeamTests
             Assert.NotEqual(
                 KeyOf(first.Items[0]),
                 KeyOf(second.Items[0]));
+            var all = first.Items.Concat(second.Items).ToList();
+            var cursor = second.NextCursor;
+            for (var i = 0; i < 20 && cursor is not null; i++)
+            {
+                var response = await fx.Client.CallToolAsync("symbol_find_references",
+                    new Dictionary<string, object?>
+                    {
+                        ["handle"] = handle,
+                        ["entireSolution"] = true,
+                        ["limit"] = 1,
+                        ["cursor"] = cursor
+                    });
+                Assert.True(response.IsError is not true, InProcessMcpFixture.TextOf(response));
+                var page = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(response);
+                all.AddRange(page.Items);
+                cursor = page.NextCursor;
+            }
+            Assert.Null(cursor);
+            Assert.Equal(all.Count, all.DistinctBy(KeyOf).Count());
+            Assert.Single(all, i => i.Kind == ReferenceLocationKind.Definition);
         }
         finally
         {
@@ -249,11 +274,26 @@ public class SymbolFindReferencesSeamTests
                 new Dictionary<string, object?> { ["handle"] = handle });
             Assert.True(result.IsError is not true, InProcessMcpFixture.TextOf(result));
             var body = InProcessMcpFixture.Deserialize<SymbolFindReferencesResultDto>(result);
-            Assert.NotEmpty(body.Items);
-            Assert.Contains(
-                body.Items,
-                i => (i.FilePath ?? string.Empty).Contains(".g.cs", StringComparison.OrdinalIgnoreCase)
-                     || (i.FilePath ?? string.Empty).Contains("CustomMarker", StringComparison.OrdinalIgnoreCase));
+            Assert.False(body.Truncated);
+            Assert.True(fx.WorkspaceHost.TryGetReadySession(out var session));
+            var project = Assert.Single(session!.Solution.Projects);
+            var generated = Assert.Single(await project.GetSourceGeneratedDocumentsAsync(),
+                document => document.Name == "CustomGenerator.Marker.g.cs");
+            var text = (await generated.GetTextAsync()).ToString();
+            const string use = "public static string Use() => CustomMarker.Who;";
+            var useLine = text.IndexOf(use, StringComparison.Ordinal);
+            Assert.True(useLine >= 0);
+            var useStart = useLine + use.IndexOf("CustomMarker", StringComparison.Ordinal);
+            var declarationStart = text.IndexOf("class CustomMarker", StringComparison.Ordinal) + "class ".Length;
+            var reference = Assert.Single(body.Items, item =>
+                item.Kind == "Reference" && item.FilePath == generated.FilePath &&
+                item.Start == useStart && item.Length == "CustomMarker".Length);
+            var definition = Assert.Single(body.Items, item =>
+                item.Kind == "Definition" && item.FilePath == generated.FilePath &&
+                item.Start == declarationStart && item.Length == "CustomMarker".Length);
+            _output.WriteLine($"{reference.FilePath}: {reference.Kind} start={reference.Start} length={reference.Length}; " +
+                $"{definition.Kind} start={definition.Start} length={definition.Length}");
+            Assert.NotEqual(declarationStart, useStart);
         }
         finally
         {
@@ -422,6 +462,22 @@ public class SymbolFindReferencesSeamTests
         Assert.DoesNotContain("DepBareRef", page.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("DepPlain", page.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("other scoped projects", page.Message, StringComparison.Ordinal);
+
+        var projectDirectory = Path.Combine(root, "DepUnrestored");
+        var objDirectory = Directory.CreateDirectory(Path.Combine(projectDirectory, "obj"));
+        await File.WriteAllTextAsync(Path.Combine(objDirectory.FullName, "project.assets.json"), "{}");
+
+        (page, error) = await service.FindReferencesAsync(session, resolved.Handle, entireSolution: true);
+        Assert.Null(error);
+        Assert.NotNull(page);
+        Assert.Matches("'DepUnrestored' \\([^;]+stale snapshot", page.Message);
+
+        await File.WriteAllTextAsync(Path.Combine(projectDirectory, "DepUnrestored.csproj"), "<Project />");
+
+        (page, error) = await service.FindReferencesAsync(session, resolved.Handle, entireSolution: true);
+        Assert.Null(error);
+        Assert.NotNull(page);
+        Assert.DoesNotContain("DepUnrestored", page.Message, StringComparison.Ordinal);
     }
 
     private static async Task<string> ResolveMarkerHandleAsync(InProcessMcpFixture fx)

@@ -297,11 +297,42 @@ public class XamlUsageIndexTests
     }
 
     [Fact]
+    public void usage_cache_rejects_old_writes_before_and_after_new_epoch_results()
+    {
+        var cache = new XamlUsageIndexCache();
+        IReadOnlyList<XamlUsagePoint> old = [];
+        IReadOnlyList<XamlUsagePoint> current = new List<XamlUsagePoint>();
+        cache.Set(7, "old", old);
+        cache.AdvanceTo(8);
+        cache.Set(7, "late-before", old);
+        Assert.False(cache.TryGet(7, "late-before", out _));
+        cache.Set(8, "current", current);
+        cache.Set(7, "late-after", old);
+        Assert.False(cache.TryGet(7, "late-after", out _));
+        Assert.True(cache.TryGet(8, "current", out var found));
+        Assert.Same(current, found);
+    }
+
+    [Fact]
     public void core_session_contract_does_not_expose_the_usage_cache()
     {
         Assert.DoesNotContain(
             typeof(IWorkspaceSession).GetProperties(),
             p => p.Name == nameof(IWorkspaceSessionCaches.XamlUsages));
+    }
+
+    [Fact]
+    public async Task workspace_tools_registration_defers_xaml_language_services()
+    {
+        var services = new ServiceCollection();
+        ServerHost.AddDotNetMcp(services, TrustedRoots.Create([Path.GetTempPath()]));
+        services.AddSingleton<LanguageAdapters>(_ =>
+            throw new InvalidOperationException("Workspace tools should resolve before XAML language services."));
+        services.AddSingleton<RoslynLanguageAdapter>(_ =>
+            throw new InvalidOperationException("Workspace tools should resolve before Roslyn queries are requested."));
+        await using var provider = services.BuildServiceProvider();
+
+        Assert.NotNull(provider.GetRequiredService<WorkspaceTools>());
     }
 
     [Fact]

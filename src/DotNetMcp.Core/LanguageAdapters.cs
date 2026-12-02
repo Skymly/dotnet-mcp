@@ -17,10 +17,12 @@ public sealed class LanguageAdapters
     public const int MaxMemberPageLimit = 100;
 
     private readonly IReadOnlyList<ILanguageAdapter> _adapters;
+    private readonly SoftBudgetOptions _softBudgets;
 
-    public LanguageAdapters(IEnumerable<ILanguageAdapter> adapters)
+    public LanguageAdapters(IEnumerable<ILanguageAdapter> adapters, SoftBudgetOptions? softBudgets = null)
     {
         _adapters = adapters.ToArray();
+        _softBudgets = softBudgets ?? SoftBudgetOptions.Default;
     }
 
     public IReadOnlyList<ILanguageAdapter> All => _adapters;
@@ -36,10 +38,14 @@ public sealed class LanguageAdapters
 
     public ILanguageAdapter? ForProjectId(Solution solution, string projectId)
     {
-        var project = solution.Projects.FirstOrDefault(p =>
-            string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase));
+        var project = FindProjectById(solution, projectId);
         return project is null ? null : ForProject(project);
     }
+
+    internal static Project? FindProjectById(Solution solution, string? projectId) =>
+        projectId?.Length == 36 && Guid.TryParseExact(projectId, "D", out var id) && id != Guid.Empty
+            ? solution.GetProject(ProjectId.CreateFromSerialized(id))
+            : null;
 
     public ILanguageAdapter? ForProjectId(IWorkspaceSession session, string projectId)
     {
@@ -89,6 +95,44 @@ public sealed class LanguageAdapters
         string? projectId = null,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_softBudgets.SingleProjectCompile <= TimeSpan.Zero) deadline.Cancel();
+        else deadline.CancelAfter(_softBudgets.SingleProjectCompile);
+        var previousCaller = ResolveBudgetContext.CallerCancellation.Value;
+        ResolveBudgetContext.CallerCancellation.Value = cancellationToken;
+        try
+        {
+            var result = await ResolveByNameCoreAsync(session, name, projectId, deadline.Token).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (result.Error is SoftBudgetExceededError) return result;
+            deadline.Token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            var projects = session.Solution.Projects.Select(p => (Id: p.Id.Id.ToString("D"), p.Name))
+                .Concat(session.FSharpSnapshot.Projects.Select(p => (Id: p.ProjectId, p.Name)))
+                .Where(p => string.IsNullOrWhiteSpace(projectId) || string.Equals(p.Id, projectId, StringComparison.OrdinalIgnoreCase))
+                .DistinctBy(p => p.Id)
+                .ToArray();
+            var coverage = projects.Length == 0 ? "" : $" Scope coverage unverified: {string.Join(", ", projects.Take(5).Select(p => p.Name))}.";
+            return (null, new SoftBudgetExceededError(
+                $"Timed out while resolving '{name}'; project scope was not fully searched.{coverage}",
+                "Pass projectId from workspace_list_projects, or retry symbol_resolve.")
+            {
+                PartialResolve = new([], projects.Select(p => p.Id).ToArray()),
+            });
+        }
+        finally
+        {
+            ResolveBudgetContext.CallerCancellation.Value = previousCaller;
+        }
+    }
+
+    private async Task<(SymbolResolveSuccess? Success, SymbolQueryError? Error)> ResolveByNameCoreAsync(
+        IWorkspaceSession session, string name, string? projectId, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(name))
         {
             return (null, new SymbolNotFoundError(
@@ -98,6 +142,7 @@ public sealed class LanguageAdapters
 
         if (!string.IsNullOrWhiteSpace(projectId))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var adapter = ForProjectId(session, projectId);
             if (adapter is null)
             {
@@ -128,10 +173,11 @@ public sealed class LanguageAdapters
 
         if (primary is not null)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var roslyn = await primary
                 .ResolveByNameAsync(session, name, projectId: null, cancellationToken)
                 .ConfigureAwait(false);
-            if (roslyn.Error is SymbolAmbiguousError)
+            if (roslyn.Error is SoftBudgetExceededError or SymbolAmbiguousError)
             {
                 return roslyn;
             }
@@ -145,10 +191,11 @@ public sealed class LanguageAdapters
 
             foreach (var fallback in fallbacks)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var hit = await fallback
                     .ResolveByNameAsync(session, name, projectId: null, cancellationToken)
                     .ConfigureAwait(false);
-                if (hit.Success is not null)
+                if (hit.Success is not null || hit.Error is not SymbolNotFoundError)
                 {
                     return hit;
                 }
@@ -163,6 +210,7 @@ public sealed class LanguageAdapters
         {
             foreach (var fallback in fallbacks)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var hit = await fallback
                     .ResolveByNameAsync(session, name, projectId: null, cancellationToken)
                     .ConfigureAwait(false);

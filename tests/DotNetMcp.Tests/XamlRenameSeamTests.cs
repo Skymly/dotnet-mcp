@@ -576,12 +576,34 @@ public class XamlRenameSeamTests
             var csAfter = await File.ReadAllTextAsync(codeBehind);
             Assert.Contains("=> HeaderText", csAfter, StringComparison.Ordinal);
             Assert.DoesNotContain("=> TitleText", csAfter, StringComparison.Ordinal);
-            // NOTE: the fake NameGenerator emits a fixed `TitleText` field
-            // regardless of x:Name (it does not parse XAML), so after apply the
-            // new name does not resolve through this fixture — a real name
-            // generator re-emits the field from the updated x:Name value. What
-            // this test does prove is the contract: the XAML value and every
-            // handwritten reference moved, and no generated document was written.
+            var freshResult = await fx.Client.CallToolAsync("xaml_resolve_name",
+                new Dictionary<string, object?> { ["path"] = axaml, ["name"] = "HeaderText" });
+            Assert.True(freshResult.IsError is not true, InProcessMcpFixture.TextOf(freshResult));
+            var fresh = InProcessMcpFixture.Deserialize<SymbolResolveResultDto>(freshResult).Handle;
+            Assert.NotEqual(handle, fresh);
+            foreach (var path in new[] { axaml, codeBehind })
+            {
+                var lines = await File.ReadAllLinesAsync(path);
+                var line = Array.FindIndex(lines, l => l.Contains("HeaderText", StringComparison.Ordinal));
+                Assert.True(line >= 0);
+                var column = lines[line].IndexOf("HeaderText", StringComparison.Ordinal) + 1;
+                var at = await fx.Client.CallToolAsync("symbol_resolve_at",
+                    new Dictionary<string, object?> { ["path"] = path, ["line"] = line + 1, ["column"] = column });
+                Assert.True(at.IsError is not true, InProcessMcpFixture.TextOf(at));
+                Assert.Equal(fresh, InProcessMcpFixture.Deserialize<SymbolResolveAtResultDto>(at).Handle);
+            }
+            var old = await fx.Client.CallToolAsync("symbol_summary", new Dictionary<string, object?> { ["handle"] = handle });
+            Assert.True(old.IsError is true, InProcessMcpFixture.TextOf(old));
+            Assert.Equal(PolicyErrorCodes.SymbolNotFound, InProcessMcpFixture.Deserialize<PolicyErrorDto>(old).Error);
+            var attribution = await fx.Client.CallToolAsync("symbol_attribution", new Dictionary<string, object?> { ["handle"] = fresh });
+            Assert.True(attribution.IsError is not true, InProcessMcpFixture.TextOf(attribution));
+            Assert.Equal(SymbolOrigin.SourceGenerator, InProcessMcpFixture.Deserialize<SymbolAttributionResultDto>(attribution).OriginKind);
+            var source = await fx.Client.CallToolAsync("symbol_source", new Dictionary<string, object?> { ["handle"] = fresh });
+            Assert.True(source.IsError is not true, InProcessMcpFixture.TextOf(source));
+            var declaration = Assert.Single(InProcessMcpFixture.Deserialize<SymbolSourceResultDto>(source).Declarations);
+            Assert.StartsWith("SourceGenerator(CustomGenerator::Avalonia.NameGenerator.NameGenerator@",
+                declaration.Origin, StringComparison.Ordinal);
+            Assert.Contains("HeaderText", declaration.Text, StringComparison.Ordinal);
         }
         finally
         {
@@ -613,7 +635,7 @@ public class XamlRenameSeamTests
                 FakeSolutionLoader.ImmediateWithAvaloniaRenameOnDisk(projectDir));
             await WorkspaceReady.OpenUntilReadyAsync(fx, solution);
 
-            var handle = await ResolveMcpAsync(fx, "SampleApp.MainWindow.TitleText");
+            var handle = await ResolveMcpAsync(fx, "GeneratorHost.PartialThing.GeneratedField");
             var preview = await fx.Client.CallToolAsync(
                 "symbol_preview_rename",
                 new Dictionary<string, object?> { ["handle"] = handle, ["newName"] = "HeaderText" });
@@ -656,6 +678,7 @@ public class XamlRenameSeamTests
             Assert.True(preview.IsError is not true, InProcessMcpFixture.TextOf(preview));
             var body = InProcessMcpFixture.Deserialize<SymbolPreviewRenameResultDto>(preview);
             Assert.Equal(epochBefore, body.Epoch);
+            Assert.Equal(handle.Split(':', 3)[1], Assert.Single(body.AffectedProjectIds));
             Assert.Contains(body.Documents, d =>
                 d.Path.EndsWith(".axaml", StringComparison.OrdinalIgnoreCase));
 

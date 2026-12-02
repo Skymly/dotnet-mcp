@@ -6,10 +6,24 @@ internal static class Suites
 {
     public static async Task RunFixturesAsync(ScenarioRunner runner)
     {
-        await using var host = new McpBenchHost([FixturePaths.Root]);
-        await RunSampleFilterAsync(runner, host).ConfigureAwait(false);
-        await RunMixedAsync(runner, host).ConfigureAwait(false);
-        await RunAvaloniaAsync(runner, host).ConfigureAwait(false);
+        // In-repository output directories inherit the checkout's analyzer config.
+        // The fixture is the trusted root, not the entire enclosing checkout.
+        var root = Directory.CreateTempSubdirectory("dnmcp-bench-fixtures-");
+        try
+        {
+            foreach (var name in new[] { "SampleFilter", "MixedCsharpVb" })
+            {
+                FixturePaths.CopySource(Path.Combine(FixturePaths.Root, name), Path.Combine(root.FullName, name));
+            }
+            await using var host = new McpBenchHost([root.FullName]);
+            await RunSampleFilterAsync(runner, host, Path.Combine(root.FullName, "SampleFilter", "Sample.slnx")).ConfigureAwait(false);
+            await RunMixedAsync(runner, host, Path.Combine(root.FullName, "MixedCsharpVb", "MixedWithFs.slnx")).ConfigureAwait(false);
+            await RunAvaloniaAsync(runner, Path.Combine(root.FullName, "xaml")).ConfigureAwait(false);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
     }
 
     public static async Task RunSyntheticAsync(ScenarioRunner runner, BenchOptions options, string? root = null)
@@ -146,9 +160,9 @@ internal static class Suites
         return RunSyntheticAsync(runner, smoke, root);
     }
 
-    private static async Task RunSampleFilterAsync(ScenarioRunner runner, McpBenchHost host)
+    private static async Task RunSampleFilterAsync(ScenarioRunner runner, McpBenchHost host, string path)
     {
-        var workspace = await runner.OpenWorkspaceAsync(host, "SampleFilter", FixturePaths.SampleSlnx)
+        var workspace = await runner.OpenWorkspaceAsync(host, "SampleFilter", path, restoreFixture: true)
             .ConfigureAwait(false);
         if (workspace is null)
         {
@@ -182,6 +196,14 @@ internal static class Suites
         {
             await MeasureProjectSurfaceAsync(runner, workspace, "SampleFilter", libA).ConfigureAwait(false);
         }
+        else
+        {
+            foreach (var tool in GeneratorDetailTools.Prepend("project_list_generators"))
+            {
+                runner.RecordRequiredSetupFailure(workspace.Name, ScenarioId("SampleFilter", tool), tool,
+                    "The generator benchmark requires the LibA project.");
+            }
+        }
 
         await runner.MeasureToolAsync(
             workspace,
@@ -189,11 +211,37 @@ internal static class Suites
             "project_diagnostics",
             "project",
             BudgetClass.BatchDiagnostics).ConfigureAwait(false);
+
+        const string sourceId = "SampleFilter.symbol.source";
+        const string positionId = "SampleFilter.symbol.resolve_at";
+        if (runner.Accepts(sourceId) || runner.Accepts(positionId))
+        {
+            var handle = await workspace.ResolveHandleAsync("LibA.Marker", libA).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Missing fixture symbol LibA.Marker.");
+            var args = new Dictionary<string, object?> { ["handle"] = handle };
+            await runner.MeasureToolAsync(
+                workspace, sourceId, "symbol_source", "symbol", BudgetClass.SingleProject, args).ConfigureAwait(false);
+            if (runner.Accepts(positionId))
+            {
+                var definition = await host.CallAsync("symbol_goto_definition", args).ConfigureAwait(false);
+                var location = McpBenchHost.Deserialize<SymbolDefinitionResultDto>(definition).Locations
+                    .First(l => l.FilePath is not null && l.Line.HasValue && l.Column.HasValue);
+                await runner.MeasureToolAsync(
+                    workspace, positionId, "symbol_resolve_at", "symbol", BudgetClass.SingleProject,
+                    new Dictionary<string, object?>
+                    {
+                        ["projectId"] = libA,
+                        ["path"] = location.FilePath,
+                        ["line"] = location.Line,
+                        ["column"] = location.Column,
+                    }).ConfigureAwait(false);
+            }
+        }
     }
 
-    private static async Task RunMixedAsync(ScenarioRunner runner, McpBenchHost host)
+    private static async Task RunMixedAsync(ScenarioRunner runner, McpBenchHost host, string path)
     {
-        var workspace = await runner.OpenWorkspaceAsync(host, "MixedWithFs", FixturePaths.MixedWithFsSlnx)
+        var workspace = await runner.OpenWorkspaceAsync(host, "MixedWithFs", path, restoreFixture: true)
             .ConfigureAwait(false);
         if (workspace is null)
         {
@@ -244,9 +292,8 @@ internal static class Suites
         }
     }
 
-    private static async Task RunAvaloniaAsync(ScenarioRunner runner, McpBenchHost _)
+    private static async Task RunAvaloniaAsync(ScenarioRunner runner, string root)
     {
-        var root = Path.Combine(Path.GetTempPath(), "dotnet-mcp-bench", "xaml");
         var project = SyntheticWorkspace.CreateXamlApp(root);
         await using var host = new McpBenchHost([root]);
         var workspace = await runner.OpenWorkspaceAsync(host, "XamlApp", project)
@@ -356,7 +403,7 @@ internal static class Suites
         {
             var members = McpBenchHost.Deserialize<SymbolMembersResultDto>(membersResult);
             methodHandle = members.Items.FirstOrDefault(i =>
-                    i.Summary.Kind is "Method" or "Function" or "Property")
+                    i.Summary.Kind is "Method" or "Function")
                 ?.Handle;
         }
 
@@ -404,6 +451,10 @@ internal static class Suites
         }
     }
 
+    private static readonly string[] GeneratorDetailTools = ["project_list_generated_sources", "project_list_generator_diagnostics"];
+
+    private static string ScenarioId(string prefix, string tool) => $"{prefix}.project.{tool["project_".Length..]}";
+
     private static async Task MeasureProjectSurfaceAsync(
         ScenarioRunner runner,
         WorkspaceCase workspace,
@@ -413,8 +464,29 @@ internal static class Suites
         var args = new Dictionary<string, object?> { ["projectId"] = projectId };
         await runner.MeasureToolAsync(workspace, $"{prefix}.project.diagnostics.single", "project_diagnostics", "project", BudgetClass.SingleProject, args).ConfigureAwait(false);
         await runner.MeasureToolAsync(workspace, $"{prefix}.project.list_generators", "project_list_generators", "project", BudgetClass.SingleProject, args).ConfigureAwait(false);
-        await runner.MeasureToolAsync(workspace, $"{prefix}.project.list_generated_sources", "project_list_generated_sources", "project", BudgetClass.SingleProject, args).ConfigureAwait(false);
-        await runner.MeasureToolAsync(workspace, $"{prefix}.project.list_generator_diagnostics", "project_list_generator_diagnostics", "project", BudgetClass.SingleProject, args).ConfigureAwait(false);
+        if (GeneratorDetailTools.Any(tool => runner.Accepts(ScenarioId(prefix, tool))))
+        {
+            var list = await workspace.Host.CallAsync("project_list_generators", args).ConfigureAwait(false);
+            var identity = list.IsError is true ? null : McpBenchHost.Deserialize<ProjectListGeneratorsResultDto>(list).Generators
+                .OrderBy(g => g.AssemblyName, StringComparer.Ordinal).ThenBy(g => g.TypeFullName, StringComparer.Ordinal)
+                .FirstOrDefault();
+            foreach (var tool in GeneratorDetailTools)
+            {
+                var id = ScenarioId(prefix, tool);
+                if (identity is null)
+                {
+                    runner.RecordRequiredSetupFailure(workspace.Name, id, tool,
+                        list.IsError is true ? "Generator discovery failed." : "The fixture reported no generator identity.");
+                    continue;
+                }
+                var generatorArgs = new Dictionary<string, object?>(args)
+                {
+                    ["assemblyName"] = identity.AssemblyName,
+                    ["typeFullName"] = identity.TypeFullName
+                };
+                await runner.MeasureToolAsync(workspace, id, tool, "project", BudgetClass.SingleProject, generatorArgs).ConfigureAwait(false);
+            }
+        }
         await runner.MeasureToolAsync(workspace, $"{prefix}.project.list_dynamic_invocations", "project_list_dynamic_invocations", "project", BudgetClass.SingleProject, args).ConfigureAwait(false);
 
         var diagnostics = await workspace.Host.CallAsync("project_diagnostics", args).ConfigureAwait(false);
@@ -492,7 +564,6 @@ internal static class Suites
         return null;
     }
 }
-
 
 
 

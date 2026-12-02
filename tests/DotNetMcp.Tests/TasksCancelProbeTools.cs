@@ -9,10 +9,19 @@ namespace DotNetMcp.Tests;
 public sealed class TasksCancelProbeObservation
 {
     private int _cancelled;
+    private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public bool SawCancelled => Volatile.Read(ref _cancelled) != 0;
+    public Task Started => _started.Task;
+    public Task Cancelled => _finished.Task;
 
-    public void MarkCancelled() => Volatile.Write(ref _cancelled, 1);
+    public void MarkStarted() => _started.TrySetResult();
+    public void MarkCancelled()
+    {
+        Volatile.Write(ref _cancelled, 1);
+        _finished.TrySetResult();
+    }
 }
 
 /// <summary>
@@ -35,6 +44,7 @@ public sealed class TasksCancelProbeTools
         CancellationToken cancellationToken = default)
     {
         seconds = Math.Clamp(seconds, 1, 600);
+        _observation.MarkStarted();
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken).ConfigureAwait(false);

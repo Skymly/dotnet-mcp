@@ -114,6 +114,7 @@ public sealed class GeneratorQueryService
         return SoftBudgetPage.PageGenerated(
             run.Sources,
             epoch,
+            projectId,
             assemblyName,
             typeFullName,
             cursor,
@@ -169,6 +170,7 @@ public sealed class GeneratorQueryService
         var (page, pageError) = SoftBudgetPage.PageGenerated(
             run.Diagnostics,
             epoch,
+            projectId,
             assemblyName,
             typeFullName,
             cursor,
@@ -274,8 +276,7 @@ public sealed class GeneratorQueryService
             }
         }
 
-        project = session.Solution.Projects.FirstOrDefault(p =>
-            string.Equals(p.Id.Id.ToString("D"), projectId, StringComparison.OrdinalIgnoreCase));
+        project = LanguageAdapters.FindProjectById(session.Solution, projectId);
         if (project is null)
         {
             if (session.FSharpSnapshot.FindProject(projectId) is not null)

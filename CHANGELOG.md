@@ -4,15 +4,24 @@ All notable product changes are recorded here. Version numbers match `src/DotNet
 
 ## Unreleased
 
+## 5.1.0 - 2026-11-28
+
 ### Added
+
+- Rename preview and apply return `affectedProjectIds` for projects containing the changed documents. Pass each ID to `project_diagnostics` to check that compilation before and after apply (#567)
 
 - `symbol_preview_rename` now returns `unverifiedMentions` — the source-side counterpart of `unverifiedXamlMentions`: name-matched hits outside the write set, reported read-only and never written. Three kinds are distinguished by `kind` plus a human `reason`: `metadataName` string literals holding the symbol's qualified/metadata name (`GetTypeByMetadataName` / `ForAttributeWithMetadataName` arguments, assembly-qualified names) are reported on every preview; `unboundAttribute` usages whose short or full name is unbound, ambiguous, or bound to another type — including spellings of the new name that may silently bind after apply; `documentation` hits in comments, doc comments, disabled text, non-exact strings, and additional documents such as PublicAPI files are collected only with the new optional `includeDocMentions` parameter. Bound attribute usages and bound crefs stay in the write set and are not double-reported. F# previews report none; apply semantics are unchanged (#562)
 
 ### Fixed
 
 - Load MSBuild Framework from the registered .NET SDK via Microsoft.Build.Locator 1.11.2. The tool no longer ships a competing Framework assembly in its application directory (#498)
+- Reduce `workspace_check_drift` latency by reusing canonical paths for read-authorization checks (#529)
 
 - `symbol_resolve` now resolves `Type.Member` names the same way the F# catalog already did — the query matches a symbol's namespace + containing-type + name path on whole trailing segments, so `Calculator.Clear`, `Outer.Inner.P`, and `Widget.M()` resolve the member directly instead of reporting `SymbolNotFound` while the bare member name is `SymbolAmbiguous`. Single-project ambiguities (overloads, same-name members across types) now list candidate signatures instead of only a projectId, and `SymbolNotFound` / `SoftBudgetExceeded` on a dotted name plus the single-project `SymbolAmbiguous` point at the "resolve the type, then `symbol_members` on its handle" path (`#561`)
+- Prioritize projects with likely source files during an unscoped C#/VB `symbol_resolve`. If its budget expires, the response includes the verified candidates found so far and `incompleteProjectIds` for the projects whose scan did not finish (#550)
+- Recognize the standard MAUI 2009 XAML directive namespace in class and name resolution, typed bindings, diagnostics, and the XAML usage index (#598)
+- `workspace_open` no longer rewrites project files when a build target supplies an analyzer or source generator (#591)
+- Batch nested project recovery when opening `.slnx` solutions, and reuse symbol-search and diagnostic results for repeated queries against the same snapshot (#602, #605, #609)
 
 ## 5.0.1 - 2026-11-06
 
@@ -37,6 +46,11 @@ All notable product changes are recorded here. Version numbers match `src/DotNet
 
 ## 5.0.0 - 2026-11-02
 
+### Migration from 4.x
+
+- Every located output uses the same position model. `line`, `column`, `endLine`, and `endColumn` are 1-based. Columns count UTF-16 code units (a tab is one column), and `endColumn` is exclusive. `project_diagnostics` and `xaml_diagnostics` renamed `startLine`, `startCharacter`, and `endCharacter` to `line`, `column`, and `endColumn`. Add 1 to stored 0-based columns. `diagnostics_list_fixes` and `diagnostics_preview_fix` take the same four fields, so you can pass a `project_diagnostics` row's positions directly. Symbol locations from `symbol_goto_definition`, `symbol_find_references`, `symbol_find_callers`, `symbol_find_implementations`, and `project_list_dynamic_invocations` include those fields alongside `start` and `length`. `InMetadata` and `None` locations omit the position fields (`#518`).
+- Resolve F# member handles from earlier versions again. Member signatures now use fully qualified parameter types in place of line-number suffixes (`#383`).
+
 ### Added
 
 - symbol_resolve_at takes `path`, `line`, `column`, and optional `projectId`, resolves the symbol at that position, and returns the same `language:projectId:signatureQualifiedName#checksum` handle as symbol_resolve, so a located output from project_diagnostics, xaml_diagnostics, symbol_find_references, symbol_goto_definition, or symbol_find_callers chains straight back into the symbol tools. Positions use the unified 1-based UTF-16 model (`endColumn` exclusive, tab is one column); the result reports the matched identifier with its normalized `line`/`column`/`endLine`/`endColumn` range, `resolvedFrom` (`Declaration`, `Reference`, `Definition`, `Invocation`), and overload candidates when one applies. Declarations, references, aliases, `var`, generics, constructors, and reduced extension methods resolve to their normalized symbols; source-generated documents resolve through Roslyn generated-document APIs and stay attributable via symbol_attribution; F# positions resolve through the frozen FCS workspace snapshot against the same catalog signatures as symbol_resolve. A position shared by multi-TFM projects returns SymbolAmbiguous until `projectId` selects a project; ambiguous overloads return SymbolAmbiguous with candidates; locals, parameters, and F# modules are not addressable and return SymbolNotAddressable with the containing member signature; a past-end-of-line column clamps onto the last token. `.xaml`/`.axaml` positions route through the wired XAML usage index (`#523`) and are refused with UnsupportedDocumentForPosition only when no index is wired, a blank or untrusted path is refused before any file access, a missing workspace document returns DocumentNotInWorkspace, and an out-of-range line returns InvalidPosition (`#519`)
@@ -52,9 +66,7 @@ All notable product changes are recorded here. Version numbers match `src/DotNet
 ### Changed
 
 - F# `symbol_find_references` and `symbol_find_callers` now search the defining project plus its transitive F# dependents by default and every F# project under `entireSolution`, matching the C#/VB scope contract; `symbol_find_implementations` merges the catalogs of the defining project and its F# dependents, and `symbol_type_hierarchy` resolves base types and interfaces declared in the F# projects the defining project transitively references. F# project references resolve through in-memory `FSharpReferencedProject` options (no dependency dll required), matching uses by logical symbol identity. A page truncated by the soft budget resumes at the next project in the scope — the `find_references` cursor payload is now v4, so v3 cursors fail decode as `StaleCursorError`; a budget of 0 scans one project per page. C#/VB dependents are never searched and the message names them instead of the old "only the defining project" wording. F# rename previews now collect edits across all dependent F# projects, while a symbol visible to C#/VB dependents is still refused with `FSharpCrossProjectRenameUnsupported` (`#526`)
-- Breaking: every located output now uses one position model — `line`/`column`/`endLine`/`endColumn` are 1-based, columns count UTF-16 code units (a tab is one column), and `endColumn` is exclusive, matching `csc` / MSBuild `file(line,col)`. `project_diagnostics` and `xaml_diagnostics` renamed `startLine`/`startCharacter`/`endCharacter` to `line`/`column`/`endColumn` and moved columns from 0-based to 1-based (add 1 to a stored 0-based column); `diagnostics_list_fixes` and `diagnostics_preview_fix` take `line`/`column`/`endLine`/`endColumn`, so a `project_diagnostics` row feeds them verbatim. Symbol locations on `symbol_goto_definition`, `symbol_find_references`, `symbol_find_callers`, and `symbol_find_implementations`, plus `project_list_dynamic_invocations`, gained the same four fields alongside `start`/`length`; `InMetadata`/`None` locations omit them (`#518`)
 - The bundled compilers are now Roslyn 5.9.0 and FSharp.Compiler.Service 43.12.402, so source generators and analyzers built for the 10.0.3xx SDK (Roslyn 5.6) keep loading and F# projects are checked with a compiler at least as new as that SDK's F# (43.11). ModelContextProtocol 2.2.0 and Microsoft.Extensions.* 10.0.13 come with it; Microsoft.Build.Locator stays on 1.9.1 (`#496`, `#498`)
-- F# member signatures now carry fully qualified parameter types instead of line-number suffixes, so fsharp: member handles issued by earlier versions must be resolved again (`#383`)
 - symbol_preview_rename, diagnostics_preview_fix, and symbol_preview_refactoring report idempotentHint=false, since each call stores a new TTL previewId (`#444`)
 - `message` on paged results is optional instead of required, matching the payloads that already omit it (`#443`)
 

@@ -261,9 +261,8 @@ public sealed partial class RoslynLanguageAdapter
     }
 
     /// <summary>
-    /// [JsonSerializable] on the handwritten partial context class is the
-    /// trigger for every generated member of that type (S9: the attribute
-    /// syntax node itself via ApplicationSyntaxReference — Exact).
+    /// [JsonSerializable] type-info properties map to attributes for their
+    /// serialized type; shared context members use the collective attributes.
     /// </summary>
     private RuleTableResult ResolveJsonSerializableTriggers(
         Project project,
@@ -275,13 +274,44 @@ public sealed partial class RoslynLanguageAdapter
             return RuleTableResult.Miss;
         }
 
-        var triggers = type.GetAttributes()
-            .Where(attribute => IsAttributeNamed(attribute, "JsonSerializableAttribute"))
-            .Select(attribute => ToAttributeTrigger(
-                project, type, "JsonSerializableAttribute", "JsonSerializable",
-                GenerationTriggerConfidence.Exact, cancellationToken))
-            .OfType<GenerationTrigger>()
+        var attributes = type.GetAttributes()
+            .Where(attribute => IsAttributeNamed(attribute, "JsonSerializableAttribute") &&
+                attribute.AttributeClass?.ContainingNamespace.ToDisplayString() == "System.Text.Json.Serialization" &&
+                attribute.AttributeClass.ContainingAssembly.Name == "System.Text.Json")
             .ToList();
+        var confidence = GenerationTriggerConfidence.Convention;
+        if (symbol is IPropertySymbol { Type: INamedTypeSymbol propertyType } property &&
+            propertyType.OriginalDefinition.MetadataName == "JsonTypeInfo`1" &&
+            propertyType.ContainingNamespace.ToDisplayString() == "System.Text.Json.Serialization.Metadata" &&
+            propertyType.ContainingAssembly.Name == "System.Text.Json" &&
+            propertyType.TypeArguments.Length == 1)
+        {
+            attributes = attributes.Where(attribute =>
+                attribute.ConstructorArguments.Length > 0 &&
+                attribute.ConstructorArguments[0] is { Kind: TypedConstantKind.Type, Value: ITypeSymbol target } &&
+                SymbolEqualityComparer.Default.Equals(target, propertyType.TypeArguments[0])).ToList();
+            var explicitlyNamed = attributes.Where(attribute => attribute.NamedArguments.Any(argument =>
+                argument.Key == "TypeInfoPropertyName" &&
+                string.Equals(argument.Value.Value as string, property.Name, StringComparison.Ordinal))).ToList();
+            if (explicitlyNamed.Count > 0)
+                attributes = explicitlyNamed;
+            else
+                attributes = attributes.Where(attribute => !attribute.NamedArguments.Any(argument =>
+                    argument.Key == "TypeInfoPropertyName" && argument.Value.Value is string)).ToList();
+            if (attributes.Count > 1)
+                return RuleTableResult.Ambiguity(
+                    $"Multiple JsonSerializable attributes match '{SymbolKey(symbol)}'.");
+            confidence = GenerationTriggerConfidence.Exact;
+        }
+
+        var triggers = new List<GenerationTrigger>();
+        foreach (var attribute in attributes)
+        {
+            if (attribute.ApplicationSyntaxReference is not { } syntaxRef) continue;
+            var node = syntaxRef.GetSyntax(cancellationToken);
+            triggers.Add(ToCodeTrigger(GenerationTriggerKind.Attribute, confidence, project, type,
+                node.Span, node.SyntaxTree, "JsonSerializable"));
+        }
 
         return triggers.Count == 0 ? RuleTableResult.Miss : RuleTableResult.Hit(triggers);
     }
@@ -299,13 +329,14 @@ public sealed partial class RoslynLanguageAdapter
         ISymbol symbol,
         CancellationToken cancellationToken)
     {
-        if (XamlUsageSource is null)
+        var xamlSource = (session as IXamlUsageSourceProvider)?.XamlUsageSource ?? XamlUsageSource;
+        if (xamlSource is null)
         {
             return [];
         }
 
         var projectId = project.Id.Id.ToString("D");
-        var usages = await XamlUsageSource
+        var usages = await xamlSource
             .GetUsagesAsync(session, projectId, cancellationToken)
             .ConfigureAwait(false);
         if (usages.Count == 0)

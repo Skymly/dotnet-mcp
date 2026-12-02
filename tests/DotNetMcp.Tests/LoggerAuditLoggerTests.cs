@@ -6,6 +6,34 @@ namespace DotNetMcp.Tests;
 public class LoggerAuditLoggerTests
 {
     [Fact]
+    public void tool_failed_logs_only_kind_and_tool_not_exception_details()
+    {
+        var logger = new CaptureLogger();
+        var audit = new LoggerAuditLogger(new SingleLoggerFactory(logger), AuditOptions.Default);
+        Exception error;
+        try
+        {
+            throw new InvalidOperationException("benign diagnostic marker");
+        }
+        catch (InvalidOperationException ex)
+        {
+            error = ex;
+        }
+
+        Assert.NotNull(error.StackTrace);
+        audit.ToolFailed("workspace_open", error);
+
+        var entry = Assert.Single(logger.Entries);
+        Assert.Null(entry.Exception);
+        Assert.Contains("tool_failed", entry.Message, StringComparison.Ordinal);
+        Assert.Contains("workspace_open", entry.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("benign diagnostic marker", entry.Message, StringComparison.Ordinal);
+        Assert.Equal(new[] { "ToolName", "{OriginalFormat}" }, entry.Fields.Select(field => field.Key));
+        Assert.DoesNotContain(entry.Fields, field =>
+            field.Value?.ToString()?.Contains("benign diagnostic marker", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
     public void path_control_characters_are_escaped_before_they_reach_the_log()
     {
         var logger = new CaptureLogger();
@@ -47,8 +75,10 @@ public class LoggerAuditLoggerTests
 
         audit.ToolInvoked("workspace_open", "secret.cs");
         audit.PathPolicyDenied("workspace_open", "secret.cs");
+        audit.ToolFailed("workspace_open", new InvalidOperationException("benign diagnostic marker"));
 
         Assert.Empty(logger.Messages);
+        Assert.Empty(logger.Entries);
     }
 
     [Fact]
@@ -104,6 +134,7 @@ public class LoggerAuditLoggerTests
     private sealed class CaptureLogger : ILogger
     {
         public List<string> Messages { get; } = new();
+        public List<(string Message, Exception? Exception, IReadOnlyList<KeyValuePair<string, object?>> Fields)> Entries { get; } = new();
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -116,7 +147,10 @@ public class LoggerAuditLoggerTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            Messages.Add(formatter(state, exception));
+            var message = formatter(state, exception);
+            Messages.Add(message);
+            var fields = state is IEnumerable<KeyValuePair<string, object?>> pairs ? pairs.ToArray() : [];
+            Entries.Add((message, exception, fields));
         }
     }
 }
