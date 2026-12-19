@@ -17,7 +17,7 @@ public class FsharpSnapshotEpochSeamTests
         {
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
-                FakeSolutionLoader.ImmediateWithFsharpSymbols(root),
+                PrepareLoader(root),
                 new WorkspaceHostOptions
                 {
                     Debounce = TimeSpan.Zero,
@@ -66,7 +66,7 @@ public class FsharpSnapshotEpochSeamTests
         {
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
-                FakeSolutionLoader.ImmediateWithFsharpSymbols(root),
+                PrepareLoader(root),
                 new WorkspaceHostOptions
                 {
                     Debounce = TimeSpan.Zero,
@@ -110,7 +110,7 @@ public class FsharpSnapshotEpochSeamTests
         {
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
-                FakeSolutionLoader.ImmediateWithFsharpSignature(root),
+                PrepareLoader(root, includeSignature: true),
                 new WorkspaceHostOptions
                 {
                     Debounce = TimeSpan.Zero,
@@ -143,6 +143,13 @@ public class FsharpSnapshotEpochSeamTests
             TryDelete(root);
         }
     }
+    private static FakeSolutionLoader PrepareLoader(string root, bool includeSignature = false)
+    {
+        // Build the mixed-language fixture (including the F# DLL) before timing workspace_open.
+        var loaded = FakeSolutionLoader.CreateFsharpSymbolsLoaded(root, includeSignature);
+        return new FakeSolutionLoader(TimeSpan.Zero, () => loaded);
+    }
+
     private static string CreateTempDir(string prefix)
     {
         var dir = Path.Combine(Path.GetTempPath(), "dotnet-mcp-fs-epoch-" + prefix + "-" + Guid.NewGuid().ToString("N"));
