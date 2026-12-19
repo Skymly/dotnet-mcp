@@ -136,7 +136,14 @@ jobs:
       - name: Build
         run: dotnet build DotNetMcp.slnx -c Release --no-restore
 
+      # Release the build's compiler and MSBuild workers before the test host
+      # loads both Roslyn and FCS. Keep the normal symbol resolution deadlines.
+      - name: Stop build servers before integration tests
+        run: dotnet build-server shutdown
+
       - name: Test
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
         # Build first: StdioHostSmokeTests launches DotNetMcp.Server.dll from the test output.
         # MSBuildWorkspace uses MSBuildLocator (DOTNET_ROOT from setup-dotnet).
         run: dotnet test DotNetMcp.slnx -c Release --no-build --verbosity normal
