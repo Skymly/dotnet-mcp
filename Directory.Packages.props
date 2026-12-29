@@ -13,7 +13,7 @@
     <!-- Test material only (GenerationTriggers fixture): pinned for the trigger rule table,
          see spikes/s9-generation-triggers/CONCLUSIONS.md. -->
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageVersion Include="FSharp.Compiler.Service" Version="43.13.404" />
+    <PackageVersion Include="FSharp.Compiler.Service" Version="43.14.102" />
     <!-- Each host excludes the Framework and StringTools runtime assets so Locator loads
          both from the same installed SDK as MSBuild (#498). -->
     <PackageVersion Include="Microsoft.Build.Framework" Version="18.9.6" />
