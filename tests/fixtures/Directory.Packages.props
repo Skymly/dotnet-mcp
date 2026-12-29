@@ -1,7 +1,8 @@
 <Project>
   <!-- Fixtures opt out of central package management. They pin their own versions on purpose:
-       CustomGenerator must stay on Microsoft.CodeAnalysis.CSharp 4.14.0, below the Roslyn that the
-       SDK ships. The test project copies tests/fixtures/** to its output directory, so this file
+       GeneratorHost loads CustomGenerator in the SDK compiler, so its Microsoft.CodeAnalysis.CSharp
+       reference must be compatible with the oldest supported .NET 10 SDK. The build-time Analyzers
+       package can move independently. The test project copies tests/fixtures/** to its output, so this file
        also covers the copies that MSBuildWorkspace loads from inside the repository tree. -->
   <PropertyGroup>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
