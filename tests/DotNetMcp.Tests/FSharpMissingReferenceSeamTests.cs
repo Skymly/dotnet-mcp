@@ -1,11 +1,14 @@
+using DotNetMcp.Core;
 using DotNetMcp.Server;
 
 namespace DotNetMcp.Tests;
 
 public class FSharpMissingReferenceSeamTests
 {
-    [Fact]
-    public async Task unbuilt_project_reference_is_reported_instead_of_only_fs0039()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task unbuilt_project_reference_is_reported_instead_of_only_fs0039(bool forcePendingCompilation)
     {
         var source = Path.Combine(MsBuildWorkspaceIntegrationTests.FixturesRoot, "FsharpProjectRef");
         Assert.True(Directory.Exists(source));
@@ -17,7 +20,10 @@ public class FSharpMissingReferenceSeamTests
             Assert.False(Directory.Exists(Path.Combine(root, "CsDep", "bin")));
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
-                solutionLoader: null);
+                solutionLoader: null,
+                softBudgetOptions: forcePendingCompilation
+                    ? new SoftBudgetOptions { SingleProjectCompile = TimeSpan.Zero }
+                    : null);
             var open = await fx.Client.CallToolAsync(
                 "workspace_open",
                 new Dictionary<string, object?> { ["path"] = fsproj });
@@ -31,11 +37,26 @@ public class FSharpMissingReferenceSeamTests
                 InProcessMcpFixture.Deserialize<WorkspaceListProjectsResultDto>(listed).Projects,
                 p => p.Name.Contains("FsApp", StringComparison.OrdinalIgnoreCase)).ProjectId;
 
-            var diagnostics = await fx.Client.CallToolAsync(
-                "project_diagnostics",
-                new Dictionary<string, object?> { ["projectId"] = fsId });
-            Assert.True(diagnostics.IsError is not true, InProcessMcpFixture.TextOf(diagnostics));
-            var page = InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(diagnostics);
+            async Task<ProjectDiagnosticsResultDto> ReadPageAsync(string? cursor)
+            {
+                var diagnostics = await fx.Client.CallToolAsync(
+                    "project_diagnostics",
+                    new Dictionary<string, object?> { ["projectId"] = fsId, ["cursor"] = cursor });
+                Assert.True(diagnostics.IsError is not true, InProcessMcpFixture.TextOf(diagnostics));
+                return InProcessMcpFixture.Deserialize<ProjectDiagnosticsResultDto>(diagnostics);
+            }
+
+            var page = await ReadPageAsync(null);
+            if (forcePendingCompilation) Assert.True(page.Truncated);
+            // A cold F# check can exceed the first page's soft budget. Its cursor awaits that same check.
+            if (page.Truncated)
+            {
+                Assert.Empty(page.Items);
+                Assert.NotNull(page.NextCursor);
+                page = await ReadPageAsync(page.NextCursor);
+            }
+            Assert.False(page.Truncated);
+            Assert.Null(page.NextCursor);
             var missing = Assert.Single(page.Items, d => d.Id == "DependencyOutputNotBuilt");
             Assert.Null(missing.Start);
             Assert.Null(missing.Length);
