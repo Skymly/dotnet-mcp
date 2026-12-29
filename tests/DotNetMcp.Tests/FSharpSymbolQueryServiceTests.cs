@@ -66,6 +66,27 @@ public class FSharpSymbolQueryServiceTests
 
     private static FSharpSymbolQueryService Adapter() => new();
 
+    [Fact]
+    public void compile_library_reads_sources_from_disk_and_emits_reusable_metadata()
+    {
+        var root = Directory.CreateTempSubdirectory("dotnet-mcp-fsharp-compile-");
+        try
+        {
+            var source = Path.Combine(root.FullName, "Widget.fs");
+            File.WriteAllText(source, "namespace FsLib\ntype Widget() = class end\n");
+            var output = FSharpSymbolQueryService.CompileLibrary(
+                Path.Combine(root.FullName, "FsLib.dll"), [source]);
+
+            var consumer = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                "Consumer", references: [MetadataReference.CreateFromImage(File.ReadAllBytes(output))]);
+            Assert.NotNull(consumer.GetTypeByMetadataName("FsLib.Widget"));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("fsharp", true)]
     [InlineData("csharp", false)]
