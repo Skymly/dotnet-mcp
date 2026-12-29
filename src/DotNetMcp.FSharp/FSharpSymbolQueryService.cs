@@ -43,28 +43,32 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
         _softBudgets = softBudgets ?? SoftBudgetOptions.Default;
         // The adapter is registered for every workspace. Create the compiler only
         // when a request needs F# options or semantic checking.
-        _checker = new Lazy<FSharpChecker>(CreateChecker);
+        _checker = new Lazy<FSharpChecker>(CreateSnapshotChecker);
     }
 
-    private FSharpChecker CreateChecker()
+    private FSharpChecker CreateSnapshotChecker()
     {
         var documentSource = FuncConvert.FromFunc<string, FSharpAsync<FSharpOption<ISourceText>?>>(TryReadSnapshot);
-        return FSharpChecker.Create(
-            null,
-            FSharpOption<bool>.Some(true),
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            FSharpOption<DocumentSource>.Some(DocumentSource.NewCustom(documentSource)),
-            null,
-            null);
+        return CreateChecker(FSharpOption<DocumentSource>.Some(DocumentSource.NewCustom(documentSource)));
     }
+
+    private static FSharpChecker CreateChecker(FSharpOption<DocumentSource>? documentSource) =>
+        FSharpChecker.Create(
+            projectCacheSize: null,
+            keepAssemblyContents: FSharpOption<bool>.Some(true),
+            keepAllBackgroundResolutions: null,
+            legacyReferenceResolver: null,
+            tryGetMetadataSnapshot: null,
+            suggestNamesForErrors: null,
+            keepAllBackgroundSymbolUses: null,
+            enableBackgroundItemKeyStoreAndSemanticClassification: null,
+            enablePartialTypeChecking: null,
+            parallelReferenceResolution: null,
+            shareImportedAssemblies: null,
+            captureIdentifiersWhenParsing: null,
+            documentSource: documentSource,
+            useTransparentCompiler: null,
+            transparentCompilerCacheSizes: null);
 
     public async Task<(SymbolResolveSuccess? Success, SymbolQueryError? Error)> ResolveByNameAsync(
         IWorkspaceSession session,
@@ -293,9 +297,7 @@ public sealed partial class FSharpSymbolQueryService : ILanguageAdapter
             Directory.CreateDirectory(dir);
         }
 
-        var checker = FSharpChecker.Create(
-            null, FSharpOption<bool>.Some(true),
-            null, null, null, null, null, null, null, null, null, null, null, null);
+        var checker = CreateChecker(documentSource: null);
         var argv = BuildCompilerArgs(outputDll, sourceFiles).ToList();
         argv.Insert(0, "fsc.dll");
         var result = FSharpAsync.RunSynchronously(
