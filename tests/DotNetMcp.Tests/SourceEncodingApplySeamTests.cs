@@ -24,12 +24,17 @@ public class SourceEncodingApplySeamTests
                 </Project>
                 """);
 
-            var latin1 = Encoding.ASCII.GetBytes("namespace App;\npublic static class Widget\n{\n    // caf")
-                .Concat(new byte[] { 0xE9 })
-                .Concat(Encoding.ASCII.GetBytes("\n    public static int Ping() => 1;\n}\n"))
-                .ToArray();
-            await File.WriteAllBytesAsync(widget, latin1);
-            var before = await File.ReadAllBytesAsync(widget);
+            // CP936 can consume the byte after 0xE9. Keep that byte inside a block comment
+            // so decoding the Latin-1 fixture cannot comment out the rename target.
+            var before = Encoding.Latin1.GetBytes("""
+                namespace App;
+                public static class Widget
+                {
+                    /* café */
+                    public static int Ping() => 1;
+                }
+                """);
+            await File.WriteAllBytesAsync(widget, before);
 
             await using var fx = new InProcessMcpFixture(
                 TrustedRoots.Create([root]),
