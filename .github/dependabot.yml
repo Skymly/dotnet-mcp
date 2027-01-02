@@ -22,6 +22,17 @@ updates:
     ignore:
       # 1.10 and later fail the build with MSBL001 until #498 is resolved.
       - dependency-name: "Microsoft.Build.Locator"
+      # Roslyn Features 5.12.0 requires matching Workspaces packages. Neither
+      # language has a Features 5.13.0 release (#634, NU1608).
+      - dependency-name: "Microsoft.CodeAnalysis.CSharp.Workspaces"
+        versions: ["5.13.0"]
+      - dependency-name: "Microsoft.CodeAnalysis.VisualBasic.Workspaces"
+        versions: ["5.13.0"]
+      - dependency-name: "Microsoft.CodeAnalysis.Workspaces.MSBuild"
+        versions: ["5.13.0"]
+      # The .NET 10 SDK cannot load CustomGenerator built against 5.13.0 (CS9057).
+      - dependency-name: "Microsoft.CodeAnalysis.CSharp"
+        versions: ["5.13.0"]
 
   # Actions are pinned to commit SHAs with a version comment; Dependabot updates both.
   - package-ecosystem: github-actions
